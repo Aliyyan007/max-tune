@@ -10,6 +10,7 @@ import {
     queueEnabled, cacheTouch, cacheAddBytes, cacheSubBytes, cacheTotal,
     cacheMetaReserve, cacheMetaGet, cacheMetaDel, cacheOldest, cacheIndexDel
 } from './queue';
+import { contentDispositionAttachment } from './content-disposition';
 
 const R2_ENDPOINT = (process.env.R2_ENDPOINT ?? '').replace(/\/$/, ''); // https://<acct>.r2.cloudflarestorage.com
 const R2_BUCKET = process.env.R2_BUCKET ?? '';
@@ -284,7 +285,7 @@ export async function cacheGet(cacheKey: string): Promise<{ objectKey: string; e
 
 export function presignGet(objectKey: string, filename?: string, ttl = 3600): string {
     const query: Record<string, string> = {};
-    if (filename) query['response-content-disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`;
+    if (filename) query['response-content-disposition'] = contentDispositionAttachment(filename);
     const { url } = signedRequest({ method: 'GET', key: objectKey, query, presign: true, expires: ttl });
     return url;
 }

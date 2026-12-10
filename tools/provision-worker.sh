@@ -5,12 +5,17 @@
 set -euo pipefail
 
 mkdir -p bin
+AMDL_SHA256="1a3a4000edd74be98efccf7f611b97d47ef822d8e059805c6aaaef98f0477747"
+if [ -f bin/amdl ] && ! echo "$AMDL_SHA256  bin/amdl" | sha256sum -c - >/dev/null 2>&1; then
+  echo "[provision] replacing outdated or corrupted bin/amdl"
+  rm -f bin/amdl
+fi
 if [ ! -f bin/amdl ]; then
-  echo "[provision] fetching pinned amdl_linux_amd64 v0.1.0"
-  curl -fsSL "https://github.com/zhaarey/apple-music-downloader/releases/download/v0.1.0/amdl_linux_amd64" -o bin/amdl
+  echo "[provision] fetching pinned amdl_linux_amd64 v0.1.4"
+  curl -fsSL "https://github.com/zhaarey/apple-music-downloader/releases/download/v0.1.4/amdl_linux_amd64" -o bin/amdl
   # The release asset is externally hosted; pin its digest so a replaced or
   # truncated artifact cannot become executable worker code silently.
-  echo "949e287d0fd92d0960ae9b14a0582c1056afaa78a7f66d486648d80673ef8d59  bin/amdl" | sha256sum -c -
+  echo "$AMDL_SHA256  bin/amdl" | sha256sum -c -
   chmod +x bin/amdl
 fi
 

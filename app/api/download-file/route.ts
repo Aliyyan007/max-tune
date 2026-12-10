@@ -11,6 +11,7 @@ import { parseDownloadSpec } from '@/lib/download-spec';
 import { rateLimit, clientIp } from '@/lib/rate-limit';
 import { liveUrlForJob, liveUrlForJobRouted, probeLiveArtifact } from '@/lib/live-download';
 import { recordGlobalFromJob } from '@/lib/recent-downloads-server';
+import { contentDispositionAttachment } from '@/lib/content-disposition';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
@@ -257,7 +258,7 @@ export async function GET(request: NextRequest) {
                 return new NextResponse(buf as any, {
                     headers: {
                         'Content-Type': MIME[ext] ?? 'application/octet-stream',
-                        'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+                        'Content-Disposition': contentDispositionAttachment(filename),
                         'Content-Length': String(buf.length)
                     }
                 });
@@ -307,7 +308,7 @@ export async function GET(request: NextRequest) {
         const filename = artifactFilename(spec.filename, ext, isPreview);
         const headers: Record<string, string> = {
             'Content-Type': MIME[ext] ?? 'application/octet-stream',
-            'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+            'Content-Disposition': contentDispositionAttachment(filename),
             'X-Audio-Format': ext,
             'Cache-Control': 'no-store',
             'X-Content-Type-Options': 'nosniff'

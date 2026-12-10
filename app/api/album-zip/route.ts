@@ -9,6 +9,7 @@ import { cacheEnabled, cacheGet, presignGet, zipCacheKeyFor } from '@/lib/downlo
 import { parseAlbumZipSpec } from '@/lib/download-spec';
 import type { AlbumZipSpec } from '@/lib/album-zip-produce';
 import { rateLimit, clientIp } from '@/lib/rate-limit';
+import { contentDispositionAttachment } from '@/lib/content-disposition';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
@@ -136,7 +137,7 @@ export async function GET(request: NextRequest) {
             return new NextResponse(buf as any, {
                 headers: {
                     'Content-Type': 'application/zip',
-                    'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(filename)}`,
+                    'Content-Disposition': contentDispositionAttachment(filename),
                     'Content-Length': String(buf.length)
                 }
             });
@@ -339,7 +340,7 @@ export async function GET(request: NextRequest) {
         return new NextResponse(stream as any, {
             headers: {
                 'Content-Type': 'application/zip',
-                'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(clean(spec.zipName))}.zip`,
+                'Content-Disposition': contentDispositionAttachment(`${clean(spec.zipName)}.zip`),
                 'Cache-Control': 'no-store'
             }
         });

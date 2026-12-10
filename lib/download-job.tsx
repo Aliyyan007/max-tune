@@ -189,7 +189,7 @@ function watchJob(
                     displayPct = 100;
                     targetPct = 100;
                     capPct = 100;
-                    setStatusBar((prev) => ({ ...prev, progress: 100, description: 'Done — your download has started', shortDesc: 'Done', icon: CheckCircle2, iconClass: '', iconNode: undefined }));
+                    setStatusBar((prev) => ({ ...prev, progress: 100, description: 'Server processing complete — browser download started', shortDesc: 'Browser downloading', icon: CheckCircle2, iconClass: '', iconNode: undefined }));
                     opts?.onLiveReady?.();
                 }
                 if (!handedOff && (p.stage !== lastStage || ['resolving', 'downloading', 'processing', 'uploading', 'sending', 'queued'].includes(p.stage))) {
@@ -198,8 +198,11 @@ function watchJob(
                     const internalPublish = p.stage === 'uploading' || p.stage === 'sending';
                     let desc = `${vis.verb}…`;
                     let shortDesc = vis.verb;
-                    const countText = (n: number, total?: number) =>
-                        p.unit === 'tracks' ? `track ${Math.min(n + 1, total ?? n + 1)}${total ? ` of ${total}` : ''}` : `${fmtMB(n)}${total ? ` of ${fmtMB(total)}` : ''}`;
+                    const countText = (n: number, total?: number) => {
+                        if (p.unit === 'tracks') return `track ${Math.min(n + 1, total ?? n + 1)}${total ? ` of ${total}` : ''}`;
+                        const shown = total ? Math.min(n, total) : n;
+                        return `${fmtMB(shown)}${total ? ` of ${fmtMB(total)}` : ''}`;
+                    };
                     if (p.stage === 'queued') {
                         desc = p.highPressure
                             ? `High demand — queued${p.queuePosition ? ` #${p.queuePosition}` : ''}; your download will start automatically`
@@ -224,7 +227,11 @@ function watchJob(
                             smoothSpeed = 0;
                             lastBytesStage = p.stage;
                         }
-                        if (lastBytesAt && byteCount > lastBytes) {
+                        if (lastBytesAt && byteCount < lastBytes) {
+                            lastBytes = byteCount;
+                            lastBytesAt = now;
+                            smoothSpeed = 0;
+                        } else if (lastBytesAt && byteCount > lastBytes) {
                             const instantSpeed = (byteCount - lastBytes) / Math.max((now - lastBytesAt) / 1000, 0.1);
                             smoothSpeed = smoothSpeed ? smoothSpeed * 0.65 + instantSpeed * 0.35 : instantSpeed;
                             lastBytes = byteCount;
@@ -243,8 +250,8 @@ function watchJob(
                     if (p.stage === 'resolving') pct = 10;
                     else if (p.stage === 'downloading') {
                         pct = p.unit === 'tracks'
-                            ? p.total ? 12 + Math.round((72 * Number(p.received ?? 0)) / Math.max(Number(p.total), 1)) : 40
-                            : p.total ? 14 + Math.round((72 * p.received) / p.total) : Math.min(80, 14 + Math.round(p.received / 1048576));
+                            ? p.total ? 12 + Math.round((72 * Math.min(Number(p.received ?? 0), Number(p.total))) / Math.max(Number(p.total), 1)) : 40
+                            : p.total ? 14 + Math.round((72 * Math.min(Number(p.received ?? 0), Number(p.total))) / Math.max(Number(p.total), 1)) : Math.min(80, 14 + Math.round(p.received / 1048576));
                     }
                     else if (p.stage === 'processing') pct = 90;
                     else if (internalPublish) pct = 96;

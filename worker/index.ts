@@ -25,6 +25,7 @@ import { hydrateTokenPoolFromRedis, hydrateSettingsFromRedis } from '../lib/toke
 import { liveDownloadsEnabled, validLiveToken } from '../lib/live-download';
 import { recordGlobalFromJob } from '../lib/recent-downloads-server';
 import { rmrfSafe } from '../lib/temp-cleanup';
+import { contentDispositionAttachment } from '../lib/content-disposition';
 
 // NOTE: the bundle never imports lib/platforms/index (the module that sets
 // axios keep-alive) — without this every upstream call pays a fresh TCP+TLS.
@@ -258,7 +259,7 @@ async function handleLiveRequest(req: http.IncomingMessage, res: http.ServerResp
     const headers: Record<string, string | number> = {
         ...liveCorsHeaders(),
         'Content-Type': LIVE_MIME[session.ext] ?? 'application/octet-stream',
-        'Content-Disposition': `attachment; filename*=UTF-8''${encodeURIComponent(session.filename)}`,
+        'Content-Disposition': contentDispositionAttachment(session.filename),
         'Content-Length': end - start + 1,
         'Accept-Ranges': 'bytes',
         'X-Live-Artifact': 'worker'

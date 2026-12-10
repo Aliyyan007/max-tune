@@ -338,6 +338,9 @@ export function publicJobView(j: Record<string, any>): Record<string, any> {
         worker,
         ...safe
     } = j;
+    const total = Number(safe.total ?? 0);
+    const received = Number(safe.received ?? 0);
+    if (total > 0 && received > total) safe.received = total;
     return { ...safe, error: publicErrorMessage(safe.error), worker: worker ? String(worker).slice(0, 12) : undefined };
 }
 
