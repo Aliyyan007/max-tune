@@ -1,6 +1,7 @@
 'use client';
 import { useEffect, useRef } from 'react';
 import { listPendingDownloads } from '@/lib/pending-downloads';
+import { pushDeviceId } from '@/lib/push-device';
 
 // Push subscription manager. Keeps this browser registered for download-ready
 // notifications so completed artifacts can find the user even when every tab
@@ -37,15 +38,16 @@ export default function PushManager() {
                 const sub = (await reg.pushManager.getSubscription()) ??
                     (await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: urlBase64ToUint8Array(cfg.publicKey) }));
                 const jobIds = listPendingDownloads().map((p: { jobId: string }) => p.jobId);
-                // Re-post only when the subscription+jobs tuple changes — the
-                // worker needs the job ids to know which downloads this browser
-                // is waiting for.
-                const fingerprint = `${sub.endpoint}:${jobIds.join(',')}`;
+                const device = pushDeviceId();
+                // Re-post only when the subscription/routing tuple changes. The
+                // random device id is the primary privacy boundary; job ids are
+                // retained only for compatibility with pre-device subscriptions.
+                const fingerprint = `${sub.endpoint}:${device}:${jobIds.join(',')}`;
                 if (fingerprint === postedRef.current) return;
                 const res = await fetch('/api/push-subscribe', {
                     method: 'POST',
                     headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ endpoint: sub.endpoint, keys: sub.toJSON().keys, jobs: jobIds })
+                    body: JSON.stringify({ endpoint: sub.endpoint, keys: sub.toJSON().keys, jobs: jobIds, device })
                 });
                 if (res.ok) postedRef.current = fingerprint;
             } catch {}

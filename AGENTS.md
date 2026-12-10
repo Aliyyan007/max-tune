@@ -454,9 +454,13 @@ development (only while it is on).
   this file describes the LEGACY deployment; new decryptors use the native flow.
 - **Web push**: `public/sw.js` + `components/push-manager.tsx` + `app/api/push-subscribe`.
   Permission is asked lazily inside the real download-click gesture (`__maxtuneAskPush`),
-  never on page load. Subscriptions live in Redis (`pushsub:<hash>`, indexed in
-  `pushsubs:index`, 30d TTL) with the job ids the browser waits for. The worker fans
-  out completion pushes via `lib/push-notify.ts` (web-push, VAPID envs); dead
+  never on page load. Each browser generates a random local `pushDevice` id
+  (`lib/push-device.ts`); subscriptions live in Redis (`pushsub:<hash>`, indexed in
+  `pushsubs:index` and `pushsubs:device:<hash>`, 30d TTL), while each queued job
+  records its waiting browser ids in `jobpush:<jobId>` (`lib/push-targeting.ts`).
+  The worker fans completion pushes via `lib/push-notify.ts` only to matching
+  device subscriptions; legacy exact-job subscriptions are honored while old
+  jobs age out, but an empty job list is never a broadcast wildcard. Dead
   subscriptions (404/410) are pruned. Honest model: the push is a doorbell — tapping
   it opens the app and the resumer delivers the file. Silent background file writes
   are impossible by browser design.

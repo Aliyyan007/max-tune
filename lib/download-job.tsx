@@ -13,6 +13,7 @@ import { ToastAction } from '@/components/ui/toast';
 import { saveUrl } from './browser-save';
 import { notifyRecentDownloadsChanged } from './recent-downloads';
 import { addPendingDownload, removePendingDownload, claimDelivery, type PendingDownload } from './pending-downloads';
+import { pushDeviceId } from './push-device';
 import { confirmLimitedDownload, isLimitedDownloadWarningSuppressed, openAccountDonation } from './ui-events';
 
 const sourceOf = (obj: any): string => obj?.source ?? 'qobuz';
@@ -586,7 +587,10 @@ export const createDownloadJob = async (
                         country,
                         duration: track.duration,
                         albumArtSize: settings.albumArtSize,
-                        albumArtQuality: settings.albumArtQuality
+                        albumArtQuality: settings.albumArtQuality,
+                        // Notification routing only — stripped from the validated
+                        // artifact recipe so cache identity/dedupe remain global.
+                        pushDevice: pushDeviceId()
                     };
                     // POST registers the job server-side (tokens never hit the URL),
                     // then a[download] lets Chrome own the transfer — live progress
@@ -709,7 +713,8 @@ export const createDownloadJob = async (
                             zipName: formattedZipTitle,
                             trackNamePattern: settings.trackName,
                             albumArtSize: settings.albumArtSize,
-                            albumArtQuality: settings.albumArtQuality
+                            albumArtQuality: settings.albumArtQuality,
+                            pushDevice: pushDeviceId()
                         },
                         { signal }
                     );
@@ -717,6 +722,9 @@ export const createDownloadJob = async (
                     if (!job) throw new Error('zip job not created');
                     jobId = job;
                     addPendingDownload({ jobId: job, kind: 'zip', source, filename: formattedZipTitle, title: formatTitle(result) });
+                    try {
+                        void (window as any).__maxtuneAskPush?.();
+                    } catch {}
                     // zips can be GBs — queue mode waits for the verified archive,
                     // then object storage serves the bytes rather than the web dyno.
                     const mode = res.data?.data?.mode;

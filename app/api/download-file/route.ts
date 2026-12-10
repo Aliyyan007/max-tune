@@ -12,6 +12,7 @@ import { rateLimit, clientIp } from '@/lib/rate-limit';
 import { liveUrlForJob, liveUrlForJobRouted, probeLiveArtifact } from '@/lib/live-download';
 import { recordGlobalFromJob } from '@/lib/recent-downloads-server';
 import { contentDispositionAttachment } from '@/lib/content-disposition';
+import { normalizePushDevice, registerJobPushDevice } from '@/lib/push-targeting';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
@@ -59,7 +60,9 @@ export async function POST(request: NextRequest) {
         if (!(await rateLimit(`dl:${clientIp(request.headers)}`, 30, 60))) {
             return apiError(new Error('too many download jobs — slow down'), 429);
         }
-        const spec = parseDownloadSpec(await request.json());
+        const body = await request.json();
+        const spec = parseDownloadSpec(body);
+        const pushDevice = normalizePushDevice(body?.pushDevice ?? body?.pushDeviceId);
 
         if (queueEnabled()) {
             let job = crypto.randomBytes(16).toString('hex');
@@ -131,6 +134,9 @@ export async function POST(request: NextRequest) {
                     break;
                 }
             }
+            // Register before enqueueing so even a very fast worker cannot
+            // complete the job before its completion-push owner is known.
+            if (pushDevice) await registerJobPushDevice(job, pushDevice);
             if (!deduped) {
                 try {
                     await enqueueJob(job, spec, spec.source, 'track');

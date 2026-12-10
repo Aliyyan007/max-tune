@@ -10,6 +10,7 @@ import { parseAlbumZipSpec } from '@/lib/download-spec';
 import type { AlbumZipSpec } from '@/lib/album-zip-produce';
 import { rateLimit, clientIp } from '@/lib/rate-limit';
 import { contentDispositionAttachment } from '@/lib/content-disposition';
+import { normalizePushDevice, registerJobPushDevice } from '@/lib/push-targeting';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
@@ -34,7 +35,9 @@ export async function POST(request: NextRequest) {
         if (!(await rateLimit(`zip:${clientIp(request.headers)}`, 8, 600))) {
             return apiError(new Error('too many album zip jobs — slow down'), 429);
         }
-        const spec = parseAlbumZipSpec(await request.json());
+        const body = await request.json();
+        const spec = parseAlbumZipSpec(body);
+        const pushDevice = normalizePushDevice(body?.pushDevice ?? body?.pushDeviceId);
         let id = crypto.randomBytes(16).toString('hex');
         if (queueEnabled()) {
             if (cacheEnabled()) {
@@ -81,6 +84,9 @@ export async function POST(request: NextRequest) {
                     break;
                 }
             }
+            // Register before enqueueing so completion pushes remain scoped to
+            // the browser that attached itself to this zip job.
+            if (pushDevice) await registerJobPushDevice(id, pushDevice);
             if (!deduped) {
                 try {
                     await enqueueJob(id, spec, spec.source, 'zip');

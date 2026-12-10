@@ -1,10 +1,12 @@
 // Server/worker-side web-push fan-out.
 //
-// When a job completes, every browser subscription that registered interest in
-// that job id gets a "download ready" push. Delivery is best-effort and fully
-// optional — the artifact is durable in R2 either way; the push is only the
-// doorbell that brings the user back to collect it.
+// When a job completes, only browser subscriptions whose random per-device
+// identity registered interest in that job get a "download ready" push.
+// Delivery is best-effort and fully optional — the artifact is durable in R2
+// either way; the push is only the doorbell that brings the user back to
+// collect it.
 import { cmd, queueEnabled } from '@/lib/queue';
+import { jobPushDevices, normalizePushDevice, pushDeviceIndexKey, pushSubscriptionMatchesJob } from '@/lib/push-targeting';
 
 let webpush: any = null;
 let configured = false;
@@ -41,7 +43,19 @@ export async function notifyJobCompleted(jobId: string, title: string, body: str
         // fanning the same job notification out twice.
         const firstSender = await cmd('SET', `pushsent:${jobId}`, String(Date.now()), 'PX', 24 * 3600 * 1000, 'NX').catch(() => null);
         if (firstSender !== 'OK') return 0;
-        const keys: string[] = (await cmd('SMEMBERS', 'pushsubs:index').catch(() => [])) ?? [];
+        const targetDevices = await jobPushDevices(jobId);
+        const targetSet = new Set(targetDevices);
+        // New jobs are routed by random per-browser device ids. Prefer the
+        // per-device subscription index, but fall back to the full registry if
+        // an index write was lost. While pre-device jobs age out (24h), an
+        // unrouted job may still use the legacy exact-job list — never an
+        // empty list, which used to mean an unintended broadcast.
+        const indexed = targetDevices.length
+            ? (await Promise.all(targetDevices.map((device) => cmd('SMEMBERS', pushDeviceIndexKey(device)).catch(() => [])))).flat().map(String)
+            : [];
+        const keys: string[] = indexed.length
+            ? [...new Set(indexed)]
+            : ((await cmd('SMEMBERS', 'pushsubs:index').catch(() => [])) ?? []);
         if (!keys.length) return 0;
         const payload = JSON.stringify({
             title,
@@ -64,10 +78,12 @@ export async function notifyJobCompleted(jobId: string, title: string, body: str
                     sub = JSON.parse(String(raw));
                 } catch {}
                 if (!sub?.endpoint || !sub?.keys?.p256dh) return;
-                // Only subscribers who actually asked about this job. An empty
-                // jobs list means "subscribe to everything" (early subscribers).
-                const jobs: string[] = Array.isArray(sub.jobs) ? sub.jobs : [];
-                if (jobs.length && !jobs.includes(jobId)) return;
+                // Privacy boundary: completion pushes go only to the browser
+                // identity attached to this job. Legacy subscriptions created
+                // before device ids existed may match an exact job id, but an
+                // empty jobs list is never a wildcard broadcast.
+                const device = normalizePushDevice(sub.device);
+                if (!pushSubscriptionMatchesJob(sub, jobId, targetSet)) return;
                 try {
                     await wp.sendNotification(
                         { endpoint: sub.endpoint, keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth } },
@@ -78,6 +94,7 @@ export async function notifyJobCompleted(jobId: string, title: string, body: str
                 } catch (e: any) {
                     // 404/410 = subscription expired or revoked — prune it.
                     if (e?.statusCode === 404 || e?.statusCode === 410) {
+                        if (device) await cmd('SREM', pushDeviceIndexKey(device), k).catch(() => {});
                         await cmd('DEL', k).catch(() => {});
                         await cmd('SREM', 'pushsubs:index', k).catch(() => {});
                     }
