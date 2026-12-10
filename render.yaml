@@ -27,6 +27,10 @@ envVarGroups:
         sync: false
       - key: AMAZON_MUSIC_TOKEN
         sync: false
+      - key: SPOTIFY_CLIENT_ID
+        sync: false
+      - key: SPOTIFY_CLIENT_SECRET
+        sync: false
       - key: SPOTIFY_SESSION_JSON
         sync: false
       - key: TIDAL_ACCESS_TOKEN
@@ -35,6 +39,8 @@ envVarGroups:
         sync: false
       - key: DEEZER_ARL
         sync: false
+      - key: QOBUZ_API_BASE
+        value: https://www.qobuz.com/api.json/0.2/
       - key: QOBUZ_APP_ID
         sync: false
       - key: QOBUZ_SECRET
@@ -56,6 +62,20 @@ envVarGroups:
         value: https://max-tune-worker.onrender.com
       - key: METRICS_TOKEN
         sync: false
+      # Public branding/source values. NEXT_PUBLIC_* values are compiled into
+      # the web build, so changing them requires a rebuild rather than only a restart.
+      - key: NEXT_PUBLIC_APPLICATION_NAME
+        value: Max Tune
+      - key: NEXT_PUBLIC_GITHUB
+        value: https://github.com/Aliyyan007/max-tune
+      # Optional browser push notifications. Generate or copy the matching
+      # VAPID keypair; the subject should be the public web service URL.
+      - key: VAPID_PUBLIC_KEY
+        sync: false
+      - key: VAPID_PRIVATE_KEY
+        sync: false
+      - key: VAPID_SUBJECT
+        value: https://max-tune.onrender.com
       # Optional account-offer notification mail. Leave blank to store offers
       # privately without sending email. Gmail requires an app password or a
       # proper SMTP relay — never use the mailbox owner's normal password.
