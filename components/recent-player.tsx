@@ -14,6 +14,17 @@ function newestPlayable(items: RecentDownload[]): RecentDownload | null {
     return items.find((x) => x.artifactKey) ?? null;
 }
 
+// Only browser-class mobile devices get visibility pausing. Touch laptops and
+// desktop browsers may continue background radio playback as before.
+function isMobileBrowser(): boolean {
+    if (typeof navigator === 'undefined') return false;
+    const ua = navigator.userAgent;
+    const uaDataMobile = Boolean((navigator as any).userAgentData?.mobile);
+    return uaDataMobile ||
+        /Android|webOS|iPhone|iPad|iPod|BlackBerry|IEMobile|Opera Mini|Mobile/i.test(ua) ||
+        (/Macintosh/.test(ua) && navigator.maxTouchPoints > 1);
+}
+
 export default function RecentPlayer() {
     const audioRef = useRef<HTMLAudioElement | null>(null);
     const currentKeyRef = useRef<string>('');
@@ -24,9 +35,12 @@ export default function RecentPlayer() {
         const audio = audioRef.current;
         if (!audio) return;
         registerPlayerAudio(audio);
+        const pauseOnHidden = isMobileBrowser();
+        const canPlayInCurrentVisibility = () => !pauseOnHidden || !document.hidden;
+        let pausedForHiddenTab = false;
 
         const tryPlay = async (): Promise<boolean> => {
-            if (!audio.src) return false;
+            if (!audio.src || !canPlayInCurrentVisibility()) return false;
             try {
                 await audio.play();
                 unlockedRef.current = true;
@@ -75,11 +89,35 @@ export default function RecentPlayer() {
         window.addEventListener('pointerdown', unlock, { capture: true });
         window.addEventListener('keydown', unlock, { capture: true });
 
+        // Mobile browsers must not keep the radio audible after Chrome/the tab
+        // is backgrounded. Pause only audio that was actually playing; when the
+        // user returns, resume that same playback instead of restarting a track.
+        const pauseForHiddenPage = (force = false) => {
+            if (!pauseOnHidden || (!force && !document.hidden)) return;
+            if (!audio.paused && !audio.ended) {
+                pausedForHiddenTab = true;
+                audio.pause();
+            }
+        };
+        const onVisibilityChange = () => {
+            if (!pauseOnHidden) return;
+            if (document.hidden) {
+                pauseForHiddenPage();
+            } else if (pausedForHiddenTab) {
+                pausedForHiddenTab = false;
+                void tryPlay();
+            }
+        };
+        const onPageHide = () => pauseForHiddenPage(true);
+        document.addEventListener('visibilitychange', onVisibilityChange);
+        window.addEventListener('pagehide', onPageHide);
+
         // Recovery for transient CDN/network stalls and browsers that pause media
         // after a long background period. Playback remains user-volume controlled;
-        // this only resumes a radio the browser had already allowed to start.
+        // this only resumes a radio the browser had already allowed to start. On
+        // mobile the tryPlay visibility guard prevents background recovery.
         const recovery = setInterval(() => {
-            if (unlockedRef.current && audio.src && audio.paused && !audio.ended) void tryPlay();
+            if (unlockedRef.current && audio.src && audio.paused && !audio.ended && !pausedForHiddenTab) void tryPlay();
         }, 5000);
 
         const onError = () => {
@@ -99,6 +137,8 @@ export default function RecentPlayer() {
             clearInterval(timer);
             clearInterval(recovery);
             audio.removeEventListener('error', onError);
+            document.removeEventListener('visibilitychange', onVisibilityChange);
+            window.removeEventListener('pagehide', onPageHide);
             window.removeEventListener('pointerdown', unlock, { capture: true } as any);
             window.removeEventListener('keydown', unlock, { capture: true } as any);
             registerPlayerAudio(null);

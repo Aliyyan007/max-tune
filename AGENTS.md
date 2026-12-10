@@ -128,7 +128,10 @@ Max Tune is Aliyyan's substantial multi-platform evolution of the original Qobuz
   download jobs remain strictly single-platform. Player is
   `components/recent-player.tsx`, a hidden HTML5 `<audio>` engine that follows
   the newest feed item, retries transient failures, and waits for a real user
-  gesture when autoplay is blocked. `components/player-volume.tsx` is the
+  gesture when autoplay is blocked. Browser-class mobile devices pause radio
+  playback while their page is hidden/backgrounded and resume only playback that
+  was actually playing when the user returns; desktop background playback is
+  unchanged. `components/player-volume.tsx` is the
   compact always-visible header mute control persisted through
   `lib/player-store.ts`: fine-pointer devices reveal the slider on
   hover/focus like YouTube, while coarse-pointer devices reveal it on tap and
