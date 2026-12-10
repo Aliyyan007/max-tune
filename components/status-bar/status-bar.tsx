@@ -25,6 +25,13 @@ export type StatusBarProps = {
     processing: boolean;
     queue?: QueueProps[];
     onCancel?: () => void;
+    icon?: LucideIcon | null;
+    iconClass?: string;
+    // Compact one-liner for the collapsed pill — the full description carries
+    // speed/ETA detail that cannot fit in the compressed view.
+    shortDesc?: string;
+    // Custom animated visual (e.g. the 3D DRM cube) — takes precedence over icon.
+    iconNode?: React.ReactNode;
 };
 
 const StatusBar = () => {
@@ -64,7 +71,13 @@ const StatusBar = () => {
                                                 exit={{ opacity: 0, y: 10, maxHeight: 0 }}
                                                 className='max-w-full'
                                             >
-                                                <CardDescription className='text-nowrap max-w-full truncate'>{statusBar.description}</CardDescription>
+                                                <CardDescription className='text-nowrap max-w-full truncate flex items-center justify-center gap-1.5'>
+                                                    {statusBar.iconNode ??
+                                                        (statusBar.icon && (
+                                                            <statusBar.icon className={`w-3.5 h-3.5 shrink-0 ${statusBar.iconClass ?? ''}`} />
+                                                        ))}
+                                                    <span className='truncate'>{statusBar.description}</span>
+                                                </CardDescription>
                                             </motion.div>
                                         )}
                                     </AnimatePresence>
@@ -117,18 +130,18 @@ const StatusBar = () => {
                         onClick={() => setStatusBar({ ...statusBar, open: true, openPreference: true })}
                         className='sm:w-[20%] w-[80%] flex items-center justify-center flex-col py-4 gap-1 h-auto pointer-events-auto'
                     >
-                        <ChevronUp className='w-4 h-4' />
+                        <ChevronUp className='w-4 h-4 shrink-0' />
                         <AnimatePresence>
                             {statusBar.description && (
                                 <motion.div
                                     initial={{ opacity: 0, y: -10, maxHeight: 0 }}
                                     animate={{ opacity: 1, y: 0, maxHeight: 20 }}
                                     exit={{ opacity: 0, y: 10, maxHeight: 0 }}
-                                    className='flex items-center justify-center text-center'
+                                    className='flex items-center justify-center text-center gap-1 w-full px-2 overflow-hidden'
                                 >
-                                    <p>{statusBar.description}</p>
-                                    <DotIcon className='min-w-[20px] min-h-[20px] size-[20px]' />
-                                    <p>{Math.round(statusBar.progress)}%</p>
+                                    <p className='truncate min-w-0 text-xs'>{statusBar.shortDesc ?? statusBar.description}</p>
+                                    <DotIcon className='min-w-[14px] min-h-[14px] size-[14px] shrink-0' />
+                                    <p className='shrink-0 text-xs font-semibold tabular-nums'>{Math.round(statusBar.progress)}%</p>
                                 </motion.div>
                             )}
                         </AnimatePresence>

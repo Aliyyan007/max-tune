@@ -5,11 +5,12 @@ import path from 'path';
 import crypto from 'crypto';
 import { apiError } from '@/lib/platforms';
 import { createJob, claimJob, streamTaggedTrack, setProgress, stagedFileFor, registerStaged, artifactFilename } from '@/lib/server-download';
-import { queueEnabled, enqueueJob, jobGet, jobSet, jobExpire, publicJobView, cmd } from '@/lib/queue';
-import { cacheEnabled, cacheGet, presignGet, cacheKeyFor } from '@/lib/download-cache';
+import { queueEnabled, enqueueJob, jobGet, jobSet, jobExpire, publicJobView, cmd, queuePosition, queueCapacitySnapshot } from '@/lib/queue';
+import { cacheEnabled, cacheGet, presignGet, cacheKeyFor, cacheForget } from '@/lib/download-cache';
 import { parseDownloadSpec } from '@/lib/download-spec';
 import { rateLimit, clientIp } from '@/lib/rate-limit';
-import { liveUrlForJob } from '@/lib/live-download';
+import { liveUrlForJob, liveUrlForJobRouted, probeLiveArtifact } from '@/lib/live-download';
+import { recordGlobalFromJob } from '@/lib/recent-downloads-server';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
@@ -20,13 +21,33 @@ const MIME: Record<string, string> = {
     m4a: 'audio/mp4',
     mp4: 'audio/mp4',
     webm: 'audio/webm',
-    opus: 'audio/webm',
+    opus: 'audio/ogg',
     ogg: 'audio/ogg',
     wav: 'audio/wav'
 };
 
 const publishedArtifactReady = (j: Record<string, any>): boolean =>
     j?.stage === 'done' && Boolean(j.resultUrl || (j.resultJson?.objectKey && j.resultName) || j.resultB64);
+
+const LOSSY_FLOOR_CODECS = new Set(['MP3', 'AAC', 'OGG', 'OPUS']);
+
+// A cached object smaller than this floor cannot be a complete artifact for
+// the requested duration: it is either a legacy job-scoped preview written
+// before previews became ephemeral, or a truncated/corrupt object. Serving it
+// would lock the user into a clip no retry can escape, so undersized hits are
+// purged and treated as misses instead. The floor is deliberately
+// conservative — half the nominal bitrate for explicit lossy recipes, never
+// more than a 64kbps-equivalent — so no legitimate artifact is ever rejected.
+function fullAudioSizeFloor(spec: { duration?: number; codec?: string; bitrate?: number }): number {
+    const duration = Number(spec.duration ?? 0);
+    if (!duration || duration <= 0) return 0;
+    const bitrate = Number(spec.bitrate ?? 0);
+    const lossy = bitrate > 0 && LOSSY_FLOOR_CODECS.has(String(spec.codec ?? '').toUpperCase());
+    const bytesPerSec = lossy ? Math.min(8000, bitrate * 62.5) : 8000;
+    return Math.floor(duration * bytesPerSec);
+}
+
+const truthyFlag = (v: any): boolean => v === true || v === 'true' || v === '1' || v === 1;
 
 // POST: client submits the full download spec (settings + service tokens) → {job}
 // so the GET can be a plain <a download> navigation that Chrome owns end-to-end.
@@ -49,16 +70,27 @@ export async function POST(request: NextRequest) {
                 // free-tier artifact.
                 const hit = await cacheGet(cacheKeyFor(spec)).catch(() => null);
                 if (hit) {
-                    const filename = artifactFilename(spec.filename, hit.ext, false);
-                    await jobSet(job, {
-                        state: 'done', stage: 'done', kind: 'track', cacheHit: '1',
-                        resultUrl: presignGet(hit.objectKey, filename, 6 * 3600),
-                        resultExt: hit.ext, resultName: filename,
-                        resultJson: { objectKey: hit.objectKey, size: hit.size, cacheHit: true, isPreview: false },
-                        received: hit.size, sent: hit.size, total: hit.size, at: Date.now()
-                    });
-                    await jobExpire(job);
-                    return NextResponse.json({ success: true, data: { job, cached: true, mode: 'queue' } });
+                    // Defense in depth: even in the full-track namespace a
+                    // legacy preview object (written job-scoped before previews
+                    // became ephemeral) or a truncated upload would poison
+                    // every future download of this recording. The size floor
+                    // catches them without ever rejecting a legitimate artifact.
+                    const floor = fullAudioSizeFloor(spec);
+                    if (floor > 0 && hit.size < floor) {
+                        console.warn(`[cache] refusing undersized hit ${hit.objectKey} (${hit.size}B < ${floor}B floor for a ${spec.duration}s track) — purging and re-producing`);
+                        cacheForget(hit.objectKey, hit.size).catch(() => {});
+                    } else {
+                        const filename = artifactFilename(spec.filename, hit.ext, false);
+                        await jobSet(job, {
+                            state: 'done', stage: 'done', kind: 'track', cacheHit: '1',
+                            resultUrl: presignGet(hit.objectKey, filename, 6 * 3600),
+                            resultExt: hit.ext, resultName: filename,
+                            resultJson: { objectKey: hit.objectKey, size: hit.size, cacheHit: true, isPreview: false },
+                            received: hit.size, sent: hit.size, total: hit.size, at: Date.now()
+                        });
+                        await jobExpire(job);
+                        return NextResponse.json({ success: true, data: { job, cached: true, mode: 'queue' } });
+                    }
                 }
             }
 
@@ -73,14 +105,23 @@ export async function POST(request: NextRequest) {
                     const prior = await jobGet(existingJob).catch(() => null);
                     const priorState = String(prior?.state ?? prior?.stage ?? '');
                     const freshMissing = !prior && Date.now() - existingAt < 10_000;
-                    if ((prior && priorState !== 'error') || freshMissing) {
+                    // A terminal PREVIEW job must never capture future downloads:
+                    // previews are degraded placeholders (entitlement/transient
+                    // failure), and attaching for 24h locked users into the 30s
+                    // clip even after the native path would have succeeded.
+                    const rj = prior?.resultJson && typeof prior.resultJson === 'object' ? prior.resultJson : {};
+                    const priorIsPreview =
+                        rj.isPreview === true || rj.isPreview === 'true' || rj.isPreview === '1' || rj.isPreview === 1 ||
+                        prior?.isPreview === true || prior?.isPreview === 'true' || prior?.isPreview === '1' || prior?.isPreview === 1;
+                    const priorTerminalPreview = priorIsPreview && (priorState === 'done' || prior?.stage === 'done');
+                    if ((prior && priorState !== 'error' && !priorTerminalPreview) || freshMissing) {
                         job = existingJob;
                         deduped = true;
                         break;
                     }
                     await cmd('DEL', dedupeKey).catch(() => {});
                 }
-                const reserved = await cmd('SET', dedupeKey, `${job}:${Date.now()}`, 'PX', 30 * 60 * 1000, 'NX').catch(() => null);
+                const reserved = await cmd('SET', dedupeKey, `${job}:${Date.now()}`, 'PX', 24 * 60 * 60 * 1000, 'NX').catch(() => null);
                 if (reserved) break;
                 const winner = await cmd('GET', dedupeKey).catch(() => null);
                 if (winner) {
@@ -97,7 +138,23 @@ export async function POST(request: NextRequest) {
                     throw e;
                 }
             }
-            return NextResponse.json({ success: true, data: { job, mode: 'queue', deduped, liveUrl: liveUrlForJob(job) } });
+            const created = await jobGet(job).catch(() => null);
+            const qp = created?.stage === 'queued' ? await queuePosition(job, String(created.queue ?? '')).catch(() => undefined) : undefined;
+            const capacity = await queueCapacitySnapshot().catch(() => null);
+            return NextResponse.json({
+                success: true,
+                data: {
+                    job,
+                    mode: 'queue',
+                    deduped,
+                    liveUrl: liveUrlForJob(job),
+                    queuePosition: qp,
+                    activeDownloads: capacity?.active,
+                    waitingDownloads: capacity?.waiting,
+                    maxConcurrentDownloads: capacity?.capacity,
+                    highPressure: capacity?.highPressure
+                }
+            });
         }
 
         const job = createJob(spec);
@@ -118,7 +175,7 @@ export async function HEAD(request: NextRequest) {
     if (j.stage === 'error') return new NextResponse(null, { status: 502, headers: { 'Cache-Control': 'no-store' } });
     const liveReady = j.liveReady === '1' || j.liveReady === 'true' || j.liveReady === true;
     const liveExpiresAt = Number(j.liveExpiresAt ?? 0);
-    const liveUrl = liveReady && !publishedArtifactReady(j) && (!liveExpiresAt || liveExpiresAt > Date.now()) ? liveUrlForJob(id) : null;
+    const liveUrl = liveReady && !publishedArtifactReady(j) && (!liveExpiresAt || liveExpiresAt > Date.now()) ? await liveUrlForJobRouted(id, j.worker) : null;
     if (liveUrl) return NextResponse.redirect(liveUrl, 302);
     return new NextResponse(null, {
         status: j.stage === 'done' ? 410 : 202,
@@ -141,10 +198,17 @@ export async function GET(request: NextRequest) {
             const j = await jobGet(id);
             if (!j) return failResponse(request, 'download job expired — retry', 410);
             if (j.stage === 'error') return failResponse(request, publicJobView(j).error ?? 'download failed', 502);
+            const rj0 = j.resultJson && typeof j.resultJson === 'object' ? j.resultJson : {};
+            const ephemeralJob = truthyFlag(rj0.ephemeral);
             if (wantsLive) {
                 const liveReady = j.liveReady === '1' || j.liveReady === 'true' || j.liveReady === true;
                 const liveExpiresAt = Number(j.liveExpiresAt ?? 0);
-                const liveUrl = liveReady && !publishedArtifactReady(j) && (!liveExpiresAt || liveExpiresAt > Date.now()) ? liveUrlForJob(id) : null;
+                // Done ephemeral jobs are excluded from this fast redirect: the
+                // worker lane is their ONLY artifact store, so they must go
+                // through the probed delivery path below rather than risk a
+                // browser navigation into a lane whose file is already gone.
+                const unprobed = !(j.stage === 'done' && ephemeralJob);
+                const liveUrl = unprobed && liveReady && !publishedArtifactReady(j) && (!liveExpiresAt || liveExpiresAt > Date.now()) ? await liveUrlForJobRouted(id, j.worker) : null;
                 if (liveUrl) return NextResponse.redirect(liveUrl, 302);
                 if (j.stage !== 'done') {
                     return NextResponse.json({ success: false, error: 'live artifact is not ready yet', stage: j.stage ?? 'queued' }, { status: 202, headers: { 'Retry-After': '1', 'Cache-Control': 'no-store' } });
@@ -153,9 +217,39 @@ export async function GET(request: NextRequest) {
             if (j.stage !== 'done') {
                 return NextResponse.json({ success: false, error: 'job not ready', stage: j.stage ?? 'queued' }, { status: 202, headers: { 'Retry-After': '2', 'Cache-Control': 'no-store' } });
             }
+            // Ephemeral preview delivery. Preview artifacts are never published
+            // to R2 or inline into Redis (beyond the small-file fallback below)
+            // — the worker live lane is their only store and stays alive for
+            // the session TTL after completion. Redirect there only after a
+            // server-side probe: the file may already be gone (lane expired or
+            // worker restarted), and a dead-lane redirect would surface as an
+            // opaque browser download failure instead of an honest error.
+            if (ephemeralJob && !(j as any).resultB64) {
+                const liveReady = j.liveReady === '1' || j.liveReady === 'true' || j.liveReady === true;
+                const liveExpiresAt = Number(j.liveExpiresAt ?? 0);
+                const usable = liveReady && (!liveExpiresAt || liveExpiresAt > Date.now());
+                if (usable) {
+                    const liveUrl = await liveUrlForJobRouted(id, j.worker);
+                    if (liveUrl) {
+                        const probe = await probeLiveArtifact(liveUrl);
+                        if (probe !== 'gone') {
+                            await recordGlobalFromJob(j).catch(() => {});
+                            return NextResponse.redirect(liveUrl, 302);
+                        }
+                    }
+                }
+                return failResponse(request, 'this preview artifact is ephemeral and has expired — start the download again to regenerate it', 410);
+            }
             const objectKey = j.resultJson?.objectKey;
             const resultUrl = objectKey && j.resultName ? presignGet(objectKey, j.resultName, 6 * 3600) : j.resultUrl;
-            if (resultUrl) return NextResponse.redirect(resultUrl, 302);
+            if (resultUrl) {
+                // The artifact is being handed to a browser right now — record
+                // it in the global recent-downloads registry. This is the one
+                // authoritative point every successful delivery passes through,
+                // so the public list mirrors reality across all visitors.
+                await recordGlobalFromJob(j).catch(() => {});
+                return NextResponse.redirect(resultUrl, 302);
+            }
             if ((j as any).resultB64) {
                 const buf = Buffer.from((j as any).resultB64, 'base64');
                 const ext = j.resultExt ?? 'flac';

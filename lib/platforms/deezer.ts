@@ -207,6 +207,14 @@ export function getSession(arl: string): Promise<DeezerSession> {
     return p;
 }
 
+// Start the authenticated session handshake while metadata search is still
+// running. getSession caches the in-flight promise, so the resolver reuses the
+// same handshake instead of paying for it serially on first radio playback.
+export function warmDeezerSession(ctx: RequestContext): void {
+    const arl = ctx.tokens.deezerArl || pickToken('deezer') || process.env.DEEZER_ARL || '';
+    if (arl) void getSession(arl).catch(() => {});
+}
+
 // ---------- anonymous gw-light session for metadata ----------
 // deezer.com's own web client API (gw-light.php): pageSearch/pageAlbum/
 // pageArtist return complete objects in one call — genres (STYLE_NAME),
@@ -415,38 +423,58 @@ export async function resolveDeezerTrack(sngId: string, quality: QualityId, ctx:
     const trackToken = data.TRACK_TOKEN;
     if (!trackToken) throw new Error('Deezer did not return a track token (track unavailable or ARL expired)');
 
-    const wants = quality === '27' || quality === '7' ? ['FLAC', 'MP3_320', 'MP3_128'] : quality === '6' ? ['MP3_320', 'MP3_128'] : ['MP3_320', 'MP3_128'];
+    // Deezer HiFi now exposes hi-res FLAC as FLAC_24 on compatible masters;
+    // plain FLAC remains the CD-quality fallback within the same entitlement.
+    const wants = quality === '27' || quality === '7' ? ['FLAC_24', 'FLAC', 'MP3_320', 'MP3_128'] : quality === '6' ? ['MP3_320', 'MP3_128'] : ['MP3_320', 'MP3_128'];
     const allowed = (fmt: string) =>
-        (fmt === 'MP3_128') || (fmt === 'MP3_320' && session.webHq) || (fmt === 'FLAC' && session.webLossless);
+        (fmt === 'MP3_128') || (fmt === 'MP3_320' && session.webHq) || ((fmt === 'FLAC' || fmt === 'FLAC_24') && session.webLossless);
     const hasSize = (fmt: string) => parseInt(data[`FILESIZE_${fmt}`] ?? '0') > 0;
-    const format = wants.find((f) => allowed(f) && hasSize(f)) ?? wants.find(allowed) ?? 'MP3_128';
-
-    const res = await resilient(() =>
-        axios.post(
-            'https://media.deezer.com/v1/get_url',
-            {
-                license_token: session.licenseToken,
-                media: [{ type: 'FULL', formats: [{ cipher: 'BF_CBC_STRIPE', format }] }],
-                track_tokens: [trackToken]
-            },
-            { headers: { 'User-Agent': UA, Origin: 'https://www.deezer.com', Referer: 'https://www.deezer.com/', 'Content-Type': 'application/json' }, timeout: 20000 }
-        )
-    );
-    const media = res.data?.data?.[0];
-    // get_url error 2002 = geo-lock for the ARL's license_country — classified so
-    // the download pipeline falls through to another platform instead of dying.
-    const err0 = media?.errors?.[0];
-    if (err0?.code === 2002) {
-        throw new DownloadError('region', `Deezer track ${data.SNG_ID ?? sngId} is region-locked for this account (${session.country || 'unknown country'})`);
+    const candidates = wants.filter((f) => allowed(f) && hasSize(f));
+    if (allowed('FLAC') && !candidates.includes('FLAC')) candidates.push('FLAC');
+    if (!candidates.length) candidates.push(wants.find(allowed) ?? 'MP3_128');
+    let lastErr: any = null;
+    for (const format of candidates) {
+        try {
+            const res = await resilient(() =>
+                axios.post(
+                    'https://media.deezer.com/v1/get_url',
+                    {
+                        license_token: session.licenseToken,
+                        media: [{ type: 'FULL', formats: [{ cipher: 'BF_CBC_STRIPE', format }] }],
+                        track_tokens: [trackToken]
+                    },
+                    { headers: { 'User-Agent': UA, Origin: 'https://www.deezer.com', Referer: 'https://www.deezer.com/', 'Content-Type': 'application/json' }, timeout: 20000 }
+                )
+            );
+            const media = res.data?.data?.[0];
+            // get_url error 2002 = geo-lock for the ARL's license_country — classified so
+            // the download pipeline falls through to another platform instead of dying.
+            const err0 = media?.errors?.[0];
+            if (err0?.code === 2002) {
+                throw new DownloadError('region', `Deezer track ${data.SNG_ID ?? sngId} is region-locked for this account (${session.country || 'unknown country'})`);
+            }
+            const mediaEntry = media?.media?.[0];
+            // sources[] may hold several CDN providers — keep them all as fallbacks
+            const urls: string[] = (mediaEntry?.sources ?? []).map((s: any) => s.url).filter(Boolean);
+            if (!urls.length) {
+                lastErr = err0 ? new Error(`Deezer get_url failed for ${format}: ${JSON.stringify(err0)}`) : new Error(`Deezer get_url returned no sources for ${format}`);
+                continue;
+            }
+            return { urls, url: urls[0], format: format === 'FLAC' || format === 'FLAC_24' ? ('flac' as const) : ('mp3' as const), sngId: data.SNG_ID ?? sngId, fileSize: parseInt(data[`FILESIZE_${format}`] ?? '0') || 0 };
+        } catch (e: any) {
+            if (e instanceof DownloadError) throw e;
+            // A transport failure while asking for the best format is not evidence
+            // that the best format is unavailable. Failing down the ladder here
+            // would cache a lower-quality artifact as if it were the account's
+            // maximum. Only structured provider denials may descend.
+            const status = Number(e?.response?.status ?? 0);
+            if (!status || status >= 500 || /ECONNRESET|ECONNABORTED|ETIMEDOUT|timeout|socket|fetch failed/i.test(String(e?.code ?? '') + ' ' + String(e?.message ?? ''))) {
+                throw new DownloadError('network', `Deezer quality resolution for ${format} failed transiently: ${e?.message ?? 'network error'}`);
+            }
+            lastErr = e;
+        }
     }
-    const mediaEntry = media?.media?.[0];
-    // sources[] may hold several CDN providers — keep them all as fallbacks
-    const urls: string[] = (mediaEntry?.sources ?? []).map((s: any) => s.url).filter(Boolean);
-    if (!urls.length) {
-        if (err0) throw new Error(`Deezer get_url failed: ${JSON.stringify(err0)}`);
-        throw new Error('Deezer get_url returned no sources — format likely above account tier');
-    }
-    return { urls, url: urls[0], format: format === 'FLAC' ? ('flac' as const) : ('mp3' as const), sngId: data.SNG_ID ?? sngId, fileSize: parseInt(data[`FILESIZE_${format}`] ?? '0') || 0 };
+    throw lastErr ?? new Error('Deezer get_url returned no sources — format likely above account tier');
 }
 
 export async function resolveDeezerPreview(trackId: string): Promise<string> {

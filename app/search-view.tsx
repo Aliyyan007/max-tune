@@ -1,7 +1,7 @@
 'use client';
 
 import axios from 'axios';
-import React, { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import ReleaseCard from '@/components/release-card';
 import SearchBar from '@/components/search-bar/search-bar';
 import { Button } from '@/components/ui/button';
@@ -14,12 +14,15 @@ import { Skeleton } from '@/components/ui/skeleton';
 import { useInView } from 'react-intersection-observer';
 import { useSettings } from '@/lib/settings-provider';
 import { useTheme } from 'next-themes';
-import CountryPicker from '@/components/country-picker';
 import { useCountry } from '@/lib/country-provider';
 import PlatformPicker from '@/components/platform-picker';
+import SiteNotice from '@/components/site-notice';
+import AccountStatusPanel from '@/components/account-status-panel';
 import RecentDownloads from '@/components/recent-downloads';
 import { usePlatform } from '@/lib/platform-provider';
 import { serviceHeaders } from '@/lib/service-tokens';
+
+const APP_NAME = process.env.NEXT_PUBLIC_APPLICATION_NAME || 'Max Tune';
 
 export const filterData: FilterDataType = [
     {
@@ -218,21 +221,9 @@ const SearchView = () => {
         setMounted(true);
     }, []);
 
-    const [logoSrc, setLogoSrc] = useState<string | null>(null);
-
-    useEffect(() => {
-        if (logoSrc) URL.revokeObjectURL(logoSrc);
-        if (mounted) {
-            (async () => {
-                const logoSrc = await axios.get(resolvedTheme === 'light' ? '/logo/qobuz-web-light.png' : '/logo/qobuz-web-dark.png', { responseType: 'blob' });
-                setLogoSrc(URL.createObjectURL(logoSrc.data));
-            })();
-        }
-    }, [mounted, resolvedTheme]);
-
     const logoAnimationControls = useAnimation();
     useEffect(() => {
-        if (mounted && logoSrc)
+        if (mounted)
             setTimeout(
                 () =>
                     logoAnimationControls.start({
@@ -242,7 +233,7 @@ const SearchView = () => {
                     }),
                 100
             );
-    }, [logoAnimationControls, mounted, logoSrc]);
+    }, [logoAnimationControls, mounted]);
 
     const onSearch = async (query: string, searchFieldInput: string = searchField) => {
         const seq = ++searchSeq.current;
@@ -297,9 +288,13 @@ const SearchView = () => {
         if (query) onSearch(query);
     }, [platform]);
 
+    const filteredResults = useMemo(() => (results ? filterExplicit(results, settings.explicitContent) : null), [results, settings.explicitContent]);
+    const visibleItems = filteredResults?.[searchField]?.items ?? [];
+
     return (
         <>
-            <div className='space-y-4'>
+            <div className='w-full max-w-[720px] space-y-4'>
+                {!query && !results && <SiteNotice />}
                 <motion.div
                     className='flex flex-col select-none cursor-pointer'
                     onClick={() => {
@@ -315,26 +310,23 @@ const SearchView = () => {
                     animate={logoAnimationControls}
                     transition={{ duration: 0.5 }}
                 >
-                    {process.env.NEXT_PUBLIC_APPLICATION_NAME!.toLowerCase() === 'qobuz-dl' ? (
-                        <>
-                            {mounted && logoSrc ? (
-                                <img src={logoSrc} alt={process.env.NEXT_PUBLIC_APPLICATION_NAME!} className='w-auto h-[100px] mx-auto z-[5]' />
-                            ) : (
-                                <div className='min-h-[100px] min-w-[10px]' />
-                            )}
-                        </>
+                    {mounted ? (
+                        <img
+                            src='/logo/maxtune-wordmark.png'
+                            alt={APP_NAME}
+                            width={340}
+                            height={110}
+                            className={`mx-auto h-auto w-[min(340px,100%)] z-[5] ${resolvedTheme === 'light' ? 'invert' : ''}`}
+                        />
                     ) : (
-                        <>
-                            <h1 className='text-4xl font-bold text-center'>{process.env.NEXT_PUBLIC_APPLICATION_NAME}</h1>
-                            <p className='text-md text-center font-medium text-muted-foreground'>The simplest music downloader</p>
-                        </>
+                        <div className='min-h-[110px] min-w-[10px]' />
                     )}
                 </motion.div>
-                <div className='flex flex-col items-start justify-center'>
+                <div className='flex w-full flex-col items-center justify-center'>
                     <SearchBar onSearch={onSearch} searching={searching} setSearching={setSearching} query={query} />
 
-                    <div className='w-full flex items-center justify-between'>
-                        <div className='flex items-center gap-2'>
+                    <div className='flex w-full max-w-[652px] items-center justify-start'>
+                        <div className='flex items-center justify-start gap-2'>
                             <PlatformPicker />
                             <DropdownMenu>
                             <DropdownMenuTrigger asChild>
@@ -357,8 +349,8 @@ const SearchView = () => {
                             </DropdownMenuContent>
                             </DropdownMenu>
                         </div>
-                        <CountryPicker className='sm:hidden' />
                     </div>
+                    <AccountStatusPanel expanded={!query && !results} />
                     {searchError && (
                         <p className='text-destructive w-full text-center font-semibold'>
                             {typeof searchError === 'object' ? JSON.stringify(searchError) : searchError}
@@ -375,10 +367,10 @@ const SearchView = () => {
                         <div
                             className='grid grid-cols-2 sm:grid-cols-3 md:grid-cols-5 lg:grid-cols-6 xl:grid-cols-7 gap-4 w-full px-6 overflow-visible'
                             style={{
-                                maxHeight: `${(Math.ceil(filterExplicit(results, settings.explicitContent)[searchField].items.length / numRows) + 2) * (cardHeight + 16)}px`
+                                maxHeight: `${(Math.ceil(visibleItems.length / numRows) + 2) * (cardHeight + 16)}px`
                             }}
                         >
-                            {filterExplicit(results, settings.explicitContent)[searchField].items.map(
+                            {visibleItems.map(
                                 (result: QobuzAlbum | QobuzTrack | QobuzArtist, index: number) => {
                                     if (!result) return null;
                                     return (

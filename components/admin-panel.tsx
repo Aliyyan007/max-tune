@@ -6,7 +6,8 @@ import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } f
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from './ui/sheet';
 import { Separator } from './ui/separator';
 import { cn } from '@/lib/utils';
-import { ActivityIcon, CheckCircle2Icon, KeyRoundIcon, PlusIcon, RefreshCwIcon, ShieldIcon, Trash2Icon, XCircleIcon } from 'lucide-react';
+import { ActivityIcon, CheckCheckIcon, CheckCircle2Icon, InboxIcon, KeyRoundIcon, PlusIcon, RefreshCwIcon, RotateCcwIcon, ShieldIcon, Trash2Icon, XCircleIcon } from 'lucide-react';
+import type { UserReport } from '@/lib/reports';
 
 type TokenRow = {
     token: string;
@@ -36,6 +37,14 @@ const PLATFORM_LABELS: Record<string, string> = {
     amazon: 'Amazon session JWT'
 };
 const PLATFORM_ORDER = ['qobuz', 'deezer', 'tidal', 'spotify', 'apple', 'amazon'];
+const REPORT_CATEGORY_LABELS: Record<string, string> = {
+    bug: 'Bug',
+    download: 'Download',
+    quality: 'Quality',
+    account: 'Account/region',
+    feature: 'Feature',
+    other: 'Other'
+};
 
 async function adminCall(password: string, action: string, extra: Record<string, any> = {}) {
     const res = await fetch('/api/admin', {
@@ -63,15 +72,21 @@ const AdminPanel = () => {
     const [pwError, setPwError] = useState('');
     const [authed, setAuthed] = useState<string | null>(null); // holds the password while open
     const [stats, setStats] = useState<any>(null);
+    const [fleet, setFleet] = useState<any>(null);
     const [platformHealth, setPlatformHealth] = useState<any>(null);
     const [tokens, setTokens] = useState<Record<string, TokenRow[]>>({});
+    const [reports, setReports] = useState<UserReport[]>([]);
+    const [reportCounts, setReportCounts] = useState<{ open: number; resolved: number }>({ open: 0, resolved: 0 });
     const [newToken, setNewToken] = useState<Record<string, string>>({});
     const clickTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
 
     const refresh = useCallback(async (pw: string) => {
         const [data, healthRes] = await Promise.all([adminCall(pw, 'stats'), fetch('/api/platform-health').then((r) => r.json()).catch(() => null)]);
         setStats(data.stats);
+        setFleet(data.fleet ?? null);
         setTokens(data.tokens ?? {});
+        setReports(data.reports ?? []);
+        setReportCounts(data.reportCounts ?? { open: 0, resolved: 0 });
         setPlatformHealth(healthRes?.data?.details ?? null);
     }, []);
 
@@ -139,34 +154,183 @@ const AdminPanel = () => {
                 </DialogContent>
             </Dialog>
             <Sheet open={sheetOpen} onOpenChange={setSheetOpen}>
-                <SheetContent className='flex flex-col gap-4 overflow-hidden sm:max-w-lg'>
+                <SheetContent className='flex flex-col gap-4 overflow-hidden sm:max-w-2xl'>
                     <SheetHeader>
-                        <SheetTitle className='flex items-center gap-2'>
-                            <ActivityIcon size={18} /> Admin Panel
+                        <SheetTitle className='flex items-center gap-2 text-xl'>
+                            <ActivityIcon size={19} /> Operations admin
                         </SheetTitle>
-                        <SheetDescription>Server stats + credential pool with health & rotation</SheetDescription>
+                        <SheetDescription>Fleet health, user reports, account pools, and platform configuration</SheetDescription>
                     </SheetHeader>
                     <div className='flex-1 overflow-y-auto scrollbar-hide space-y-5 pr-1'>
                         {/* ---- stats ---- */}
                         {stats && (
-                            <div className='grid grid-cols-3 gap-2 text-center'>
-                                <div className='rounded-md border p-2'>
+                            <div className='grid grid-cols-2 gap-2 text-center sm:grid-cols-4'>
+                                <div className='rounded-lg border bg-muted/20 p-3'>
                                     <p className='text-lg font-semibold'>{Math.floor(stats.uptimeSec / 60)}m</p>
-                                    <p className='text-[10px] text-muted-foreground'>Uptime</p>
+                                    <p className='text-[10px] font-medium uppercase tracking-wide text-muted-foreground'>Uptime</p>
                                 </div>
-                                <div className='rounded-md border p-2'>
+                                <div className='rounded-lg border bg-muted/20 p-3'>
                                     <p className='text-lg font-semibold'>{stats.memoryMB}MB</p>
-                                    <p className='text-[10px] text-muted-foreground'>Memory</p>
+                                    <p className='text-[10px] font-medium uppercase tracking-wide text-muted-foreground'>Memory</p>
                                 </div>
-                                <div className='rounded-md border p-2'>
+                                <div className='rounded-lg border bg-muted/20 p-3'>
                                     <p className='text-lg font-semibold'>{stats.jobs?.active ?? 0}</p>
-                                    <p className='text-[10px] text-muted-foreground'>Active jobs</p>
+                                    <p className='text-[10px] font-medium uppercase tracking-wide text-muted-foreground'>Active jobs</p>
+                                </div>
+                                <div className='rounded-lg border bg-muted/20 p-3'>
+                                    <p className='text-lg font-semibold'>{reportCounts.open}</p>
+                                    <p className='text-[10px] font-medium uppercase tracking-wide text-muted-foreground'>Open reports</p>
                                 </div>
                             </div>
                         )}
                         <Button variant='outline' size='sm' onClick={() => authed && refresh(authed)} className='gap-2'>
                             <RefreshCwIcon size={14} /> Refresh
                         </Button>
+                        <Separator />
+                        <section className='space-y-3'>
+                            <div className='flex items-center justify-between gap-3'>
+                                <div>
+                                    <p className='flex items-center gap-2 text-sm font-semibold'>
+                                        <InboxIcon size={15} className='text-primary' />
+                                        User report inbox
+                                    </p>
+                                    <p className='mt-0.5 text-xs text-muted-foreground'>Private reports submitted from the settings menu.</p>
+                                </div>
+                                <div className='flex gap-1.5 text-[10px] font-medium'>
+                                    <span className='rounded-full border border-amber-500/30 bg-amber-500/10 px-2 py-0.5 text-amber-600 dark:text-amber-400'>{reportCounts.open} open</span>
+                                    <span className='rounded-full border px-2 py-0.5 text-muted-foreground'>{reportCounts.resolved} resolved</span>
+                                </div>
+                            </div>
+                            {reports.length ? (
+                                <div className='space-y-2'>
+                                    {reports.map((report) => (
+                                        <article key={report.id} className='rounded-lg border bg-background p-3 shadow-sm'>
+                                            <div className='flex flex-wrap items-center gap-1.5'>
+                                                <span className='rounded-full border px-2 py-0.5 text-[10px] font-medium text-muted-foreground'>
+                                                    {REPORT_CATEGORY_LABELS[report.category] ?? report.category}
+                                                </span>
+                                                {report.platform && <span className='rounded-full border px-2 py-0.5 text-[10px] font-medium capitalize text-muted-foreground'>{report.platform}</span>}
+                                                <span
+                                                    className={cn(
+                                                        'rounded-full border px-2 py-0.5 text-[10px] font-semibold',
+                                                        report.status === 'open'
+                                                            ? 'border-amber-500/30 bg-amber-500/10 text-amber-600 dark:text-amber-400'
+                                                            : 'border-emerald-500/30 bg-emerald-500/10 text-emerald-600 dark:text-emerald-400'
+                                                    )}
+                                                >
+                                                    {report.status}
+                                                </span>
+                                                <span className='ml-auto text-[10px] text-muted-foreground'>{ago(report.at)}</span>
+                                            </div>
+                                            <h3 className='mt-2 text-sm font-semibold leading-5'>{report.subject}</h3>
+                                            <p className='mt-1 whitespace-pre-wrap break-words text-xs leading-5 text-muted-foreground'>{report.details}</p>
+                                            <div className='mt-2 space-y-0.5 text-[10px] text-muted-foreground'>
+                                                {report.contact && <p className='truncate'>Contact: {report.contact}</p>}
+                                                {report.page && <p className='truncate'>Page: {report.page}</p>}
+                                            </div>
+                                            <div className='mt-3 flex justify-end gap-1.5 border-t pt-2'>
+                                                <Button
+                                                    type='button'
+                                                    size='sm'
+                                                    variant='ghost'
+                                                    className='h-7 gap-1.5 px-2 text-xs text-muted-foreground hover:text-destructive'
+                                                    onClick={() => {
+                                                        if (window.confirm('Delete this report permanently?')) mutate(() => adminCall(authed!, 'report-delete', { id: report.id }));
+                                                    }}
+                                                >
+                                                    <Trash2Icon size={13} /> Delete
+                                                </Button>
+                                                {report.status === 'open' ? (
+                                                    <Button
+                                                        type='button'
+                                                        size='sm'
+                                                        variant='outline'
+                                                        className='h-7 gap-1.5 text-xs'
+                                                        onClick={() => mutate(() => adminCall(authed!, 'report-status', { id: report.id, status: 'resolved' }))}
+                                                    >
+                                                        <CheckCheckIcon size={13} /> Mark resolved
+                                                    </Button>
+                                                ) : (
+                                                    <Button
+                                                        type='button'
+                                                        size='sm'
+                                                        variant='ghost'
+                                                        className='h-7 gap-1.5 text-xs'
+                                                        onClick={() => mutate(() => adminCall(authed!, 'report-status', { id: report.id, status: 'open' }))}
+                                                    >
+                                                        <RotateCcwIcon size={13} /> Reopen
+                                                    </Button>
+                                                )}
+                                            </div>
+                                        </article>
+                                    ))}
+                                </div>
+                            ) : (
+                                <div className='rounded-lg border border-dashed p-4 text-center'>
+                                    <InboxIcon className='mx-auto mb-2 size-5 text-muted-foreground/60' />
+                                    <p className='text-xs font-medium'>No user reports yet</p>
+                                    <p className='mt-0.5 text-[10px] text-muted-foreground'>New reports from the settings menu will appear here.</p>
+                                </div>
+                            )}
+                        </section>
+                        {fleet && (
+                            <>
+                                <Separator />
+                                <div className='space-y-2'>
+                                    <div className='flex items-center justify-between'>
+                                        <p className='font-medium text-sm'>Fleet</p>
+                                        <p className='text-[10px] text-muted-foreground'>
+                                            queue g{fleet.queue?.generic ?? 0} · a{fleet.queue?.apple ?? 0} · active {fleet.queue?.inflight ?? 0}/{fleet.queue?.capacity ?? 0}
+                                        </p>
+                                    </div>
+                                    <div className='space-y-1.5'>
+                                        {(fleet.workers ?? []).map((w: any) => (
+                                            <div key={w.id} className='rounded-md border px-2 py-1.5'>
+                                                <div className='flex items-center gap-2'>
+                                                    {w.stale ? <XCircleIcon size={13} className='text-amber-600' /> : <CheckCircle2Icon size={13} className='text-green-500' />}
+                                                    <p className='text-xs font-mono truncate'>{w.id}</p>
+                                                    <p className='ml-auto text-[10px] text-muted-foreground'>{w.active ?? 0} active · {ago(w.at)}</p>
+                                                </div>
+                                                <p className='mt-0.5 text-[10px] text-muted-foreground truncate'>
+                                                    caps {(w.caps ?? []).join('+') || 'unknown'} · done {w.metrics?.done ?? 0} · failed {w.metrics?.failed ?? 0} · deferred {w.metrics?.capacityDeferred ?? 0}
+                                                </p>
+                                            </div>
+                                        ))}
+                                        {!(fleet.workers ?? []).length && <p className='text-[10px] text-muted-foreground'>No worker heartbeats registered.</p>}
+                                    </div>
+                                    <div className='space-y-1.5'>
+                                        {(fleet.wrappers ?? []).map((w: any) => (
+                                            <div key={w.url} className='rounded-md border px-2 py-1.5'>
+                                                <div className='flex items-center gap-2'>
+                                                    {w.busy || w.stale ? <XCircleIcon size={13} className={cn(w.busy ? 'text-amber-600' : 'text-destructive')} /> : <CheckCircle2Icon size={13} className='text-green-500' />}
+                                                    <p className='text-xs font-mono truncate'>{w.url}</p>
+                                                    <p className='ml-auto text-[10px] text-muted-foreground'>{w.activeLeases ?? 0}/{w.maxConcurrency ?? 1}</p>
+                                                </div>
+                                                <p className='mt-0.5 text-[10px] text-muted-foreground truncate'>
+                                                    {(w.regions ?? []).join(',') || 'regions unknown'} · {w.source ?? 'static'} · {w.transport ?? 'http'} · {w.authRequired === false ? 'unauthenticated' : 'authenticated'}
+                                                </p>
+                                            </div>
+                                        ))}
+                                        {!(fleet.wrappers ?? []).length && <p className='text-[10px] text-muted-foreground'>No Apple decryptors registered or statically configured.</p>}
+                                    </div>
+                                    {(() => {
+                                        const occupied = (fleet.accounts ?? []).filter((a: any) => (a.activeLeases ?? 0) > 0 || a.cooldownUntil).slice(0, 10);
+                                        if (!occupied.length) return null;
+                                        return (
+                                            <div className='space-y-1'>
+                                                <p className='text-[10px] font-medium text-muted-foreground'>Occupied / cooling accounts</p>
+                                                {occupied.map((a: any) => (
+                                                    <p key={a.key} className='rounded border px-1.5 py-1 font-mono text-[9px] text-muted-foreground truncate'>
+                                                        {a.platform}:{a.key} · {a.activeLeases}/{a.maxConcurrency}
+                                                        {a.cooldownUntil ? ` · cooldown ${a.cooldownKind ?? ''}` : ''} · ok {a.ok} fail {a.fail}
+                                                    </p>
+                                                ))}
+                                            </div>
+                                        );
+                                    })()}
+                                </div>
+                            </>
+                        )}
                         {platformHealth && (
                             <>
                                 <Separator />
@@ -318,6 +482,17 @@ const AdminPanel = () => {
                         </div>
                         <Separator />
                         <div className='space-y-2'>
+                            <p className='font-medium text-sm'>Front-page developer note</p>
+                            <SiteNoteSetting
+                                current={stats?.settings?.siteNote}
+                                onSave={(v) => mutate(() => adminCall(authed!, 'set-setting', { key: 'siteNote', value: v }))}
+                            />
+                            <p className='text-[10px] text-muted-foreground'>
+                                Shown above the Max Tune logo on the clean home page. Keep it short; multiline text is supported. Save an empty value to hide it.
+                            </p>
+                        </div>
+                        <Separator />
+                        <div className='space-y-2'>
                             <p className='font-medium text-sm'>Apple wrapper-lite URL</p>
                             <AppleWrapperSetting
                                 current={stats?.settings?.appleWrapperUrl}
@@ -413,6 +588,29 @@ const TidalConnect = ({ password }: { password: string }) => {
                 </div>
             )}
             {message && <p className={cn('text-xs', state === 'error' ? 'text-destructive' : 'text-green-500')}>{message}</p>}
+        </div>
+    );
+};
+
+const SiteNoteSetting = ({ current, onSave }: { current?: string | null; onSave: (v: string) => void }) => {
+    const [val, setVal] = useState(current ?? '');
+    useEffect(() => setVal(current ?? ''), [current]);
+    return (
+        <div className='space-y-2'>
+            <textarea
+                value={val}
+                onChange={(e) => setVal(e.target.value)}
+                rows={3}
+                maxLength={600}
+                placeholder='Example: Fleet maintenance on Sunday 02:00 UTC — downloads may queue longer than usual.'
+                className='flex w-full rounded-md border border-input bg-transparent px-3 py-2 text-xs shadow-sm placeholder:text-muted-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring'
+            />
+            <div className='flex items-center justify-between gap-2'>
+                <p className='text-[10px] text-muted-foreground'>{val.length}/600</p>
+                <Button type='button' size='sm' variant='outline' onClick={() => onSave(val.trim())}>
+                    Save note
+                </Button>
+            </div>
         </div>
     );
 };

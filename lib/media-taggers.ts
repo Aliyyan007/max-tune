@@ -112,7 +112,8 @@ export function buildFFMetadata(spec: DownloadSpec, vorbisArtB64?: string): stri
 // ---------------- ID3v2.3 builder (mp3) ----------------
 const syncsafe4 = (n: number) => Buffer.from([(n >>> 21) & 0x7f, (n >>> 14) & 0x7f, (n >>> 7) & 0x7f, n & 0x7f]);
 const id3Frame = (id: string, payload: Buffer) => Buffer.concat([Buffer.from(id, 'latin1'), u32be(payload.length), Buffer.alloc(2), payload]);
-const id3Text = (id: string, text: string) => id3Frame(id, Buffer.concat([Buffer.from([0x03]), Buffer.from(text, 'utf8')]));
+const utf16Bom = (text: string) => Buffer.concat([Buffer.from([0xff, 0xfe]), Buffer.from(text, 'utf16le')]);
+const id3Text = (id: string, text: string) => id3Frame(id, Buffer.concat([Buffer.from([0x01]), utf16Bom(text)]));
 
 export function buildId3v2(spec: DownloadSpec, art?: Buffer | null, artMime = 'image/jpeg'): Buffer {
     const frames: Buffer[] = [];
@@ -131,7 +132,7 @@ export function buildId3v2(spec: DownloadSpec, art?: Buffer | null, artMime = 'i
     add('TCOP', spec.copyright);
     add('TSRC', spec.isrc);
     if (art?.length) {
-        const apic = Buffer.concat([Buffer.from([0x03]), Buffer.from(artMime + '\0', 'latin1'), Buffer.from([3]), Buffer.from('\0', 'latin1'), art]);
+        const apic = Buffer.concat([Buffer.from([0x01]), Buffer.from(artMime + '\0', 'latin1'), Buffer.from([3]), utf16Bom(''), Buffer.from('\0\0', 'latin1'), art]);
         frames.push(id3Frame('APIC', apic));
     }
     const body = Buffer.concat(frames);

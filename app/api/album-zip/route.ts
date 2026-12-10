@@ -3,11 +3,11 @@ import crypto from 'crypto';
 import fs from 'fs';
 import { Zip, AsyncZipDeflate } from 'fflate';
 import { adapters, apiError } from '@/lib/platforms';
-import { stageToFile, specFromTrack, normalizeArtUrl, setProgress, getProgress, pipelineSlots, fetchArtworkBuf } from '@/lib/server-download';
-import type { PlatformSource, ServiceTokens } from '@/lib/platforms/types';
-import { queueEnabled, enqueueJob, jobGet, jobSet, jobExpire, publicJobView, cmd } from '@/lib/queue';
+import { stageToFile, specFromTrack, normalizeArtUrl, setProgress, getProgress, pipelineSlots, fetchArtworkBuf, probeFileDuration, processArtworkBuf } from '@/lib/server-download';
+import { queueEnabled, enqueueJob, jobGet, jobSet, jobExpire, publicJobView, cmd, queuePosition, queueCapacitySnapshot } from '@/lib/queue';
 import { cacheEnabled, cacheGet, presignGet, zipCacheKeyFor } from '@/lib/download-cache';
 import { parseAlbumZipSpec } from '@/lib/download-spec';
+import type { AlbumZipSpec } from '@/lib/album-zip-produce';
 import { rateLimit, clientIp } from '@/lib/rate-limit';
 
 export const runtime = 'nodejs';
@@ -15,19 +15,6 @@ export const maxDuration = 300;
 
 // Streaming album zip — Chrome downloads it as one live attachment while the
 // server resolves, tags and writes each track into the archive progressively.
-interface AlbumZipSpec {
-    albumId: string;
-    source: PlatformSource;
-    quality: string;
-    codec: string;
-    bitrate?: number;
-    applyMeta: boolean;
-    tokens?: ServiceTokens;
-    country?: string;
-    zipName: string;
-    trackNamePattern?: string;
-}
-
 interface StoredZipJob {
     spec: AlbumZipSpec;
     at: number;
@@ -84,7 +71,7 @@ export async function POST(request: NextRequest) {
                     }
                     await cmd('DEL', dedupeKey).catch(() => {});
                 }
-                const reserved = await cmd('SET', dedupeKey, `${id}:${Date.now()}`, 'PX', 2 * 60 * 60 * 1000, 'NX').catch(() => null);
+                const reserved = await cmd('SET', dedupeKey, `${id}:${Date.now()}`, 'PX', 24 * 60 * 60 * 1000, 'NX').catch(() => null);
                 if (reserved) break;
                 const winner = await cmd('GET', dedupeKey).catch(() => null);
                 if (winner) {
@@ -101,7 +88,22 @@ export async function POST(request: NextRequest) {
                     throw e;
                 }
             }
-            return NextResponse.json({ success: true, data: { job: id, mode: 'queue', deduped } });
+            const created = await jobGet(id).catch(() => null);
+            const qp = created?.stage === 'queued' ? await queuePosition(id, String(created.queue ?? '')).catch(() => undefined) : undefined;
+            const capacity = await queueCapacitySnapshot().catch(() => null);
+            return NextResponse.json({
+                success: true,
+                data: {
+                    job: id,
+                    mode: 'queue',
+                    deduped,
+                    queuePosition: qp,
+                    activeDownloads: capacity?.active,
+                    waitingDownloads: capacity?.waiting,
+                    maxConcurrentDownloads: capacity?.capacity,
+                    highPressure: capacity?.highPressure
+                }
+            });
         }
         zipJobs.set(id, { spec, at: Date.now() });
         setProgress(id, { stage: 'queued' });
@@ -210,7 +212,7 @@ export async function GET(request: NextRequest) {
                     const artUrl = normalizeArtUrl(album.image?.large);
                     if (artUrl && spec.applyMeta !== false) {
                         try {
-                            const artBytes = await fetchArtworkBuf(artUrl);
+                            const artBytes = await processArtworkBuf(await fetchArtworkBuf(artUrl), spec);
                             const entry = new AsyncZipDeflate('cover.jpg', { level: 0 });
                             zip.add(entry);
                             entry.push(new Uint8Array(artBytes), true);
@@ -228,7 +230,9 @@ export async function GET(request: NextRequest) {
                             tokens: spec.tokens as Record<string, string>,
                             country: spec.country,
                             trackNamePattern: spec.trackNamePattern,
-                            duration: track.duration
+                            duration: track.duration,
+                            albumArtSize: spec.albumArtSize,
+                            albumArtQuality: spec.albumArtQuality
                         })
                     }));
                     // Pipeline: start producing track N+1 BEFORE awaiting track N —
@@ -256,12 +260,17 @@ export async function GET(request: NextRequest) {
                             label: `Track ${index + 1}/${tracks.length} — ${track.title}`,
                             received: index,
                             total: tracks.length,
+                            unit: 'tracks',
                             sent: 0
                         });
                         const num = String(index + 1).padStart(Math.max(String(tracks.length).length, 2), '0');
                         const nextP = index + 1 < specs.length && !dead ? tryProduce(specs[index + 1].tSpec) : null;
                         const r = await pending!;
                         pending = nextP;
+                        if (getProgress(id)?.cancelled) {
+                            if (r?.st) fs.rmSync(r.st.dir, { recursive: true, force: true });
+                            throw new Error('cancelled');
+                        }
                         if (r.e) {
                             // one region-locked/unavailable track must not kill the album
                             failed.push(`${num} ${tSpec.filename} — ${r.e?.message ?? 'download failed'}`);
@@ -270,7 +279,18 @@ export async function GET(request: NextRequest) {
                         }
                         const st = r.st;
                         try {
-                            const name = clean(`${num} ${tSpec.filename}.${st.ext}`);
+                            const gotDuration = await probeFileDuration(st.file);
+                            if (gotDuration <= 0) throw new Error('produced file is not valid/audio-parseable media');
+                            if (!st.isPreview && tSpec.duration && gotDuration < tSpec.duration * 0.6) {
+                                throw new Error(`only served a ${Math.round(gotDuration)}s clip of a ${tSpec.duration}s track`);
+                            }
+                        } catch (trackErr: any) {
+                            failed.push(`${num} ${tSpec.filename} — ${trackErr?.message ?? 'invalid media'}`);
+                            fs.rmSync(st.dir, { recursive: true, force: true });
+                            continue;
+                        }
+                        try {
+                            const name = clean(`${num} ${tSpec.filename}${st.isPreview && !/preview/i.test(tSpec.filename) ? ' (Preview)' : ''}.${st.ext}`);
                             const entry = new AsyncZipDeflate(name, { level: 0 });
                             entryOpen = true;
                             zip.add(entry);
@@ -302,6 +322,7 @@ export async function GET(request: NextRequest) {
                     zip.end();
                     clearInterval(keepalive);
                 } catch (e: any) {
+                    zipAbort.abort();
                     clearInterval(keepalive);
                     if (!dead) setProgress(id, { stage: 'error', error: e?.message ?? 'zip failed' });
                     dead = true;

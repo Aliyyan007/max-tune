@@ -10,10 +10,11 @@ import { Input } from './input';
 import { ModeToggle } from '../mode-toggle';
 import { nameVariables, platformDefaults, PlatformOutput, SettingsProps, useSettings } from '@/lib/settings-provider';
 import { usePlatform } from '@/lib/platform-provider';
-import { PLATFORMS, PlatformSource, ServiceTokens } from '@/lib/platforms/types';
+import { PLATFORMS, PlatformSource } from '@/lib/platforms/types';
 import { Separator } from './separator';
 import { Sheet, SheetContent, SheetDescription, SheetHeader, SheetTitle } from '@/components/ui/sheet';
 import { Slider } from './slider';
+import ReportDialog from '../report-dialog';
 
 const losslessCodecs = ['FLAC', 'ALAC', 'WAV', 'SOURCE'];
 
@@ -26,18 +27,6 @@ const nativeFormat: Record<PlatformSource, string> = {
     apple: 'ALAC / AAC in .m4a',
     amazon: 'FLAC HD/UltraHD up to 24-bit/192kHz (Unlimited)'
 };
-
-// personal credentials — sent per-request so self-hosters can use their own
-// subscriptions; server-side env/pool creds cover everyone else
-const tokenFields: { key: keyof ServiceTokens; label: string; hint: string }[] = [
-    { key: 'deezerArl', label: 'Deezer ARL cookie', hint: 'Cookie → arl — unlocks premium streams' },
-    { key: 'tidalToken', label: 'Tidal bearer token', hint: 'access token from a Tidal session' },
-    { key: 'spotifyId', label: 'Spotify Client ID', hint: 'developer.spotify.com app' },
-    { key: 'spotifySecret', label: 'Spotify Client Secret', hint: 'developer.spotify.com app' },
-    { key: 'appleMediaToken', label: 'Apple media-user-token', hint: 'logged-in music.apple.com session' },
-    { key: 'appleWrapper', label: 'Apple wrapper URL', hint: 'base URL of the amdl wrapper' },
-    { key: 'amazonToken', label: 'Amazon session token', hint: 'Amazon Music Unlimited session' }
-];
 
 const SettingsForm = () => {
     const { settings, setSettings, resetSettings } = useSettings();
@@ -80,6 +69,8 @@ const SettingsForm = () => {
             <Button
                 variant='outline'
                 size='icon'
+                aria-label='Open settings'
+                title='Settings'
                 onClick={() => {
                     setOpen(true);
                 }}
@@ -324,30 +315,14 @@ const SettingsForm = () => {
                     </SheetHeader>
                     <Separator />
                     <SheetHeader>
-                        <div className='flex flex-col my-1'>
-                            <SheetTitle>Service Tokens</SheetTitle>
-                            <SheetDescription>
-                                Optional — your own platform credentials. They&apos;re stored only in this browser and sent with requests, ahead of the
-                                server&apos;s configured pool.
-                            </SheetDescription>
-                        </div>
-                        <div className='space-y-3'>
-                            {tokenFields.map((f) => (
-                                <div key={f.key} className='space-y-1'>
-                                    <p className='font-medium text-sm'>{f.label}</p>
-                                    <Input
-                                        type='password'
-                                        placeholder={f.hint}
-                                        value={settings.serviceTokens?.[f.key] ?? ''}
-                                        onChange={(e) =>
-                                            setSettings((prev) => ({
-                                                ...prev,
-                                                serviceTokens: { ...prev.serviceTokens, [f.key]: e.target.value.trim() }
-                                            }))
-                                        }
-                                    />
-                                </div>
-                            ))}
+                        <div className='flex flex-col gap-3'>
+                            <div className='flex flex-col'>
+                                <p className='font-medium'>Make a report</p>
+                                <p className='text-xs text-muted-foreground'>
+                                    Report download failures, quality problems, account/region issues, or interface bugs. Reports are reviewed in the admin inbox.
+                                </p>
+                            </div>
+                            <ReportDialog />
                         </div>
                     </SheetHeader>
                     <Separator />

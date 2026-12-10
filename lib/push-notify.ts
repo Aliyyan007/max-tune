@@ -1,0 +1,91 @@
+// Server/worker-side web-push fan-out.
+//
+// When a job completes, every browser subscription that registered interest in
+// that job id gets a "download ready" push. Delivery is best-effort and fully
+// optional — the artifact is durable in R2 either way; the push is only the
+// doorbell that brings the user back to collect it.
+import { cmd, queueEnabled } from '@/lib/queue';
+
+let webpush: any = null;
+let configured = false;
+
+async function getWebPush() {
+    if (webpush) return webpush;
+    try {
+        const mod = await import('web-push');
+        webpush = mod.default ?? mod;
+        const pub = process.env.VAPID_PUBLIC_KEY;
+        const priv = process.env.VAPID_PRIVATE_KEY;
+        if (pub && priv) {
+            webpush.setVapidDetails(process.env.VAPID_SUBJECT ?? 'mailto:admin@localhost', pub, priv);
+            configured = true;
+        }
+    } catch {}
+    return configured ? webpush : null;
+}
+
+export function pushEnabled(): boolean {
+    return queueEnabled() && !!(process.env.VAPID_PUBLIC_KEY && process.env.VAPID_PRIVATE_KEY);
+}
+
+// Fan a completion push out to every subscription listing this job id.
+// Returns the number of notifications successfully handed to push services.
+export async function notifyJobCompleted(jobId: string, title: string, body: string): Promise<number> {
+    if (!pushEnabled()) return 0;
+    const wp = await getWebPush();
+    if (!wp) return 0;
+    try {
+        // Fleet-wide idempotency: lease recovery can occasionally produce a
+        // duplicate completion path, but a job must only ring the doorbell once.
+        // The atomic NX claim prevents concurrent workers/web replicas from
+        // fanning the same job notification out twice.
+        const firstSender = await cmd('SET', `pushsent:${jobId}`, String(Date.now()), 'PX', 24 * 3600 * 1000, 'NX').catch(() => null);
+        if (firstSender !== 'OK') return 0;
+        const keys: string[] = (await cmd('SMEMBERS', 'pushsubs:index').catch(() => [])) ?? [];
+        if (!keys.length) return 0;
+        const payload = JSON.stringify({
+            title,
+            body,
+            tag: `maxtune-job-${jobId}`,
+            url: '/',
+            icon: '/icons/maxtune-192.png',
+            badge: '/icons/maxtune-192.png'
+        });
+        let sent = 0;
+        await Promise.all(
+            keys.map(async (k) => {
+                const raw = await cmd('GET', k).catch(() => null);
+                if (!raw) {
+                    await cmd('SREM', 'pushsubs:index', k).catch(() => {});
+                    return;
+                }
+                let sub: any = null;
+                try {
+                    sub = JSON.parse(String(raw));
+                } catch {}
+                if (!sub?.endpoint || !sub?.keys?.p256dh) return;
+                // Only subscribers who actually asked about this job. An empty
+                // jobs list means "subscribe to everything" (early subscribers).
+                const jobs: string[] = Array.isArray(sub.jobs) ? sub.jobs : [];
+                if (jobs.length && !jobs.includes(jobId)) return;
+                try {
+                    await wp.sendNotification(
+                        { endpoint: sub.endpoint, keys: { p256dh: sub.keys.p256dh, auth: sub.keys.auth } },
+                        payload,
+                        { TTL: 86400 }
+                    );
+                    sent++;
+                } catch (e: any) {
+                    // 404/410 = subscription expired or revoked — prune it.
+                    if (e?.statusCode === 404 || e?.statusCode === 410) {
+                        await cmd('DEL', k).catch(() => {});
+                        await cmd('SREM', 'pushsubs:index', k).catch(() => {});
+                    }
+                }
+            })
+        );
+        return sent;
+    } catch {
+        return 0;
+    }
+}

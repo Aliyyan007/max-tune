@@ -208,6 +208,8 @@ const ReleaseCard = ({
                             ) : (
                                 <img
                                     crossOrigin='anonymous'
+                                    loading='lazy'
+                                    decoding='async'
                                     src={(album || result).image?.small}
                                     alt={formatTitle(result)}
                                     className={cn(
@@ -379,4 +381,4 @@ const ReleaseCard = ({
     );
 };
 
-export default ReleaseCard;
+export default React.memo(ReleaseCard);

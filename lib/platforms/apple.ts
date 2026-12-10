@@ -47,6 +47,25 @@ async function getDevToken(): Promise<string> {
 
 const storefront = (ctx?: RequestContext) => (ctx?.country ?? process.env.APPLE_STOREFRONT ?? 'us').toLowerCase();
 
+/** Best-effort account-plan probe using the same account endpoint the Apple
+ * web player uses. Not part of the catalog API contract, so callers must treat
+ * failures as unknown rather than proof of a free account. */
+export async function probeAppleAccount(mediaUserToken: string): Promise<{ active: boolean; storefront?: string }> {
+    const token = await getDevToken();
+    const res = await axios.get('https://amp-api.music.apple.com/v1/me/account', {
+        params: { meta: 'subscription' },
+        headers: {
+            Authorization: `Bearer ${token}`,
+            'Media-User-Token': mediaUserToken,
+            Origin: 'https://music.apple.com',
+            'User-Agent': UA
+        },
+        timeout: 12000
+    });
+    const sub = res.data?.meta?.subscription ?? res.data?.data?.attributes?.subscription ?? {};
+    return { active: !!sub.active, storefront: sub.storefront ? String(sub.storefront).toUpperCase() : undefined };
+}
+
 async function am(path: string, params: Record<string, any> = {}, ctx?: RequestContext): Promise<any> {
     const token = await getDevToken();
     return (

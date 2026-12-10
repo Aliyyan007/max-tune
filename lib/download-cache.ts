@@ -107,7 +107,8 @@ function stableNormalize(v: any): any {
 function credentialScope(source: string, tokens?: Record<string, string>): string {
     const t = tokens ?? {};
     let material = '';
-    if (source === 'deezer') material = t.deezerArl ?? '';
+    if (source === 'qobuz') material = (t as any).qobuzAuthToken ?? '';
+    else if (source === 'deezer') material = t.deezerArl ?? '';
     else if (source === 'tidal') material = t.tidalToken ?? '';
     else if (source === 'apple' || source === 'apple-native' || source === 'apple-preview') material = `${t.appleMediaToken ?? ''}\n${t.appleWrapper ?? ''}`;
     else if (source === 'amazon' || source === 'amazon-native') material = t.amazonToken ?? '';
@@ -138,10 +139,17 @@ export function cacheKeyFor(spec: {
     isrc?: string;
     upc?: string;
     artUrl?: string;
+    albumArtSize?: number;
+    albumArtQuality?: number;
     tokens?: Record<string, string>;
 }): string {
+    const appleEpoch = spec.source.startsWith('apple');
     const recipe = stableNormalize({
-        v: 4,
+        // Apple epoch 2: metadata-aware rendition selection + repaired amdl can
+        // produce true ALAC for recordings whose older ladder cached honest but
+        // lower-quality AAC fallbacks. Cache is an optimization, never a reason
+        // to freeze a track at a formerly degraded quality.
+        v: spec.source === 'qobuz' ? 5 : appleEpoch ? 6 : 4,
         source: spec.source,
         credentialScope: credentialScope(spec.source, spec.tokens),
         id: String(spec.id),
@@ -162,7 +170,9 @@ export function cacheKeyFor(spec: {
         copyright: spec.copyright,
         isrc: spec.isrc,
         upc: spec.upc,
-        artUrl: spec.artUrl
+        artUrl: spec.artUrl,
+        albumArtSize: spec.albumArtSize,
+        albumArtQuality: spec.albumArtQuality
     });
     const digest = sha256(JSON.stringify(recipe)).slice(0, 32);
     return `t/v3/${spec.source}/${spec.id}/${digest}`;
@@ -171,8 +181,25 @@ export function cacheKeyFor(spec: {
 // Preview artifacts share the same output recipe but live in a distinct cache
 // namespace. Otherwise a free-tier clip could poison the cache entry for a
 // later entitled full-track download (or vice versa).
+//
+// HISTORICAL NOTE: standalone track previews are no longer written to the
+// cache AT ALL (they are ephemeral, delivered through the worker live lane /
+// inline result only). This key shape survives solely so legacy objects can
+// be recognized — see isPreviewObjectKey below. Album zips containing preview
+// tracks still use previewZipCacheKeyFor: zips are user-requested bundles and
+// their write behavior is intentionally unchanged.
 export function previewCacheKeyFor(spec: Parameters<typeof cacheKeyFor>[0]): string {
     return `${cacheKeyFor(spec)}/preview`;
+}
+
+// Defense in depth: preview artifacts must never be served as cache hits.
+// Track previews are ephemeral by design — even if a legacy object somehow
+// survives in the bucket (e.g. the deleted `…/preview/job-<id>.<ext>` writes,
+// or any future bug), a cache lookup must skip it and re-produce. The zip
+// `/previewmix/` namespace is filtered for the same reason: those objects are
+// job-scoped one-offs and were never legitimate hits either.
+export function isPreviewObjectKey(key: string): boolean {
+    return key.includes('/preview');
 }
 
 // Album zip recipes are deliberately separate from track objects. Keep this
@@ -186,10 +213,12 @@ export function zipCacheKeyFor(spec: {
     bitrate?: number;
     applyMeta?: boolean;
     trackNamePattern?: string;
+    albumArtSize?: number;
+    albumArtQuality?: number;
     tokens?: Record<string, string>;
 }): string {
     const recipe = stableNormalize({
-        v: 2,
+        v: spec.source === 'qobuz' ? 3 : 2,
         source: spec.source,
         albumId: String(spec.albumId),
         credentialScope: credentialScope(spec.source, spec.tokens),
@@ -197,7 +226,9 @@ export function zipCacheKeyFor(spec: {
         quality: spec.quality ?? '27',
         bitrate: spec.bitrate,
         applyMeta: spec.applyMeta !== false,
-        trackNamePattern: spec.trackNamePattern
+        trackNamePattern: spec.trackNamePattern,
+        albumArtSize: spec.albumArtSize,
+        albumArtQuality: spec.albumArtQuality
     });
     const digest = sha256(JSON.stringify(recipe)).slice(0, 32);
     return `z/v2/${spec.source}/${spec.albumId}/${digest}`;
@@ -239,6 +270,10 @@ export async function cacheGet(cacheKey: string): Promise<{ objectKey: string; e
             return { key, size, modified };
         })
         .filter((o) => o.key.startsWith(`${cacheKey}.`) && o.size >= 0)
+        // Never serve preview artifacts as cache hits, however they ended up
+        // in the bucket — previews are ephemeral degraded objects and a hit
+        // would lock later entitled downloads into a 30s clip.
+        .filter((o) => !isPreviewObjectKey(o.key))
         .sort((a, b) => b.modified - a.modified);
     const hit = objects[0];
     if (!hit) return null;
@@ -404,4 +439,22 @@ export async function objectDelete(key: string): Promise<void> {
     const { url, headers } = signedRequest({ method: 'DELETE', key });
     const r = await fetch(url, { method: 'DELETE', headers });
     if (!r.ok && r.status !== 404) throw new Error(`r2 delete ${r.status}: ${(await r.text()).slice(0, 160)}`);
+}
+
+// Remove an object AND its LRU bookkeeping — used when a cache entry is
+// judged unserveable (legacy preview artifacts, truncation garbage) so the
+// poison neither hits again nor occupies the byte budget until eviction.
+export async function cacheForget(objectKey: string, sizeHint = 0): Promise<void> {
+    if (!cacheEnabled()) return;
+    let size = 0;
+    if (queueEnabled()) {
+        try {
+            size = (await cacheMetaGet(objectKey)) || sizeHint;
+        } catch {}
+    }
+    await objectDelete(objectKey).catch(() => {});
+    if (!queueEnabled()) return;
+    await cacheMetaDel(objectKey).catch(() => {});
+    await cacheIndexDel(objectKey).catch(() => {});
+    if (size) await cacheSubBytes(size).catch(() => {});
 }

@@ -9,7 +9,6 @@ import axios from 'axios';
 import { QobuzSearchResults } from '@/lib/qobuz-dl';
 import AutocompleteCard from './autocomplete-card';
 import { useCountry } from '@/lib/country-provider';
-import CountryPicker from '../country-picker';
 import { usePlatform } from '@/lib/platform-provider';
 import { serviceHeaders } from '@/lib/service-tokens';
 
@@ -108,10 +107,10 @@ const SearchBar = ({
     }, [searchInput, platform, country]);
 
     return (
-        <div className='flex items-center gap-2 relative'>
+        <div className='relative flex w-full max-w-[652px] items-center gap-2'>
             <div
                 onClick={() => inputRef.current?.focus()}
-                className='bg-background border relative sm:w-[600px] w-full tracking-wide font-semibold rounded-md flex gap-0.5 items-center py-1 px-3'
+                className='bg-background border relative min-w-0 flex-1 tracking-wide font-semibold rounded-md flex gap-0.5 items-center py-1 px-3'
             >
                 <Label htmlFor='search'>
                     <SearchIcon className='!size-5' />
@@ -139,9 +138,6 @@ const SearchBar = ({
                         setSearchInput(event.currentTarget.value);
                     }}
                 />
-                <div className='flex'>
-                    <CountryPicker className='hidden sm:flex' />
-                </div>
             </div>
             <Button
                 size='icon'

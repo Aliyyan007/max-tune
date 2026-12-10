@@ -249,17 +249,81 @@ function tidalSessionStore(fields: Record<string, string>) {
         try {
             admin.add('tidal', fields.access_token, 'auto-refresh');
         } catch {}
+        try {
+            import('../queue').then((q) => {
+                void q.kvSet('setting:tidalAccessToken', fields.access_token!);
+                if (fields.expires_at) void q.kvSet('setting:tidalAccessTokenExpiresAt', fields.expires_at);
+            });
+        } catch {}
     }
+}
+
+function jwtExpiryMs(token: string): number {
+    try {
+        const payload = token.split('.')[1];
+        if (!payload) return 0;
+        const decoded = JSON.parse(Buffer.from(payload.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'));
+        return Number(decoded?.exp ?? 0) * 1000;
+    } catch {
+        return 0;
+    }
+}
+
+async function validSharedTidalAccessToken(marginMs = 2 * 60 * 1000): Promise<string | null> {
+    const [token, storedExpiry] = await Promise.all([getSettingShared('tidalAccessToken'), getSettingShared('tidalAccessTokenExpiresAt')]);
+    if (!token) return null;
+    const expiry = Number(storedExpiry ?? 0) || jwtExpiryMs(token);
+    return expiry > Date.now() + marginMs ? token : null;
+}
+
+async function acquireTidalRefreshLock(): Promise<boolean> {
+    try {
+        const q = await import('../queue');
+        if (!q.queueEnabled()) return true;
+        return (await q.cmd('SET', 'lock:tidal-refresh', String(Date.now()), 'PX', 30000, 'NX')) === 'OK';
+    } catch {
+        // If the coordination plane is briefly unavailable, prefer availability;
+        // the local in-process mutex still prevents the common duplicate refresh.
+        return true;
+    }
+}
+
+async function releaseTidalRefreshLock(): Promise<void> {
+    try {
+        const q = await import('../queue');
+        if (q.queueEnabled()) await q.cmd('DEL', 'lock:tidal-refresh').catch(() => {});
+    } catch {}
 }
 
 export async function refreshTidalToken(): Promise<string | null> {
     tidalRefreshing ??= (async () => {
+        // Another web/worker process may already have minted a perfectly valid
+        // token. Refresh tokens rotate, so checking the shared artifact first
+        // avoids needless rotation and most cross-process races.
+        const alreadyFresh = await validSharedTidalAccessToken();
+        if (alreadyFresh) return alreadyFresh;
+        const locked = await acquireTidalRefreshLock();
+        if (!locked) {
+            for (let i = 0; i < 10; i++) {
+                await new Promise((resolve) => setTimeout(resolve, 500));
+                const token = await validSharedTidalAccessToken();
+                if (token) return token;
+            }
+            return null;
+        }
         try {
+            // Re-check after acquiring the distributed lock: the holder may have
+            // completed while this process was waiting for the lock result.
+            const freshAfterLock = await validSharedTidalAccessToken();
+            if (freshAfterLock) return freshAfterLock;
             const session = tidalSessionLoad();
+            // Redis is the newest rotated credential. Env/file values are only
+            // bootstrap seeds — preferring them after rotation would repeatedly
+            // resurrect an invalidated refresh token.
             const refreshToken =
-                process.env.TIDAL_REFRESH_TOKEN ||
                 (await getSettingShared('tidalRefreshToken')) ||
-                session?.refresh_token;
+                session?.refresh_token ||
+                process.env.TIDAL_REFRESH_TOKEN;
             if (!refreshToken) return null;
             const res = await axios.post(
                 'https://auth.tidal.com/v1/oauth2/token',
@@ -280,10 +344,24 @@ export async function refreshTidalToken(): Promise<string | null> {
         } catch {
             return null;
         } finally {
+            await releaseTidalRefreshLock();
             setTimeout(() => (tidalRefreshing = null), 0);
         }
     })();
     return tidalRefreshing;
+}
+
+async function ensureTidalTokenFresh(): Promise<void> {
+    try {
+        const envToken = process.env.TIDAL_ACCESS_TOKEN;
+        const expiry = envToken ? jwtExpiryMs(envToken) : 0;
+        const sharedFresh = await validSharedTidalAccessToken(5 * 60 * 1000);
+        // Refresh proactively when the operator's bearer is expired or within
+        // five minutes of expiry. Pool tokens without expiry metadata still get
+        // validated normally through /sessions.
+        if (sharedFresh) return;
+        if (!expiry || expiry < Date.now() + 5 * 60 * 1000) await refreshTidalToken();
+    } catch {}
 }
 
 function headers(ctx: RequestContext): Record<string, string> {
@@ -294,26 +372,37 @@ function headers(ctx: RequestContext): Record<string, string> {
     return { 'x-tidal-token': ANON_CLIENT_ID, 'User-Agent': UA };
 }
 
-async function annotateTidalAccount(token: string, countryCode: string, userId: number) {
+export async function annotateTidalAccount(token: string, countryCode: string, userId: number) {
     const meta: Parameters<typeof annotateToken>[2] = { region: countryCode, tier: 'unknown', tierLabel: 'plan not exposed by Tidal session API' };
     try {
         // Legacy user subscription endpoint — not part of the playback flow, but
         // when present it gives the operator real tier evidence instead of a guess.
-        const sub = (await axios.get(`${BASE}/users/${userId}/subscription`, { headers: { authorization: `Bearer ${token}`, 'User-Agent': UA }, timeout: 10000 })).data;
-        const quality = String(sub?.highestSoundQuality ?? sub?.soundQuality ?? sub?.type ?? '').toUpperCase();
-        if (quality) {
-            const premium = /LOSSLESS|HIFI|HI_RES|MASTER|HIGH/.test(quality);
+        const sub = (await axios.get(`${BASE}/users/${userId}/subscription`, {
+            params: { countryCode },
+            headers: { authorization: `Bearer ${token}`, 'User-Agent': UA },
+            timeout: 10000
+        })).data;
+        const quality = String(sub?.highestSoundQuality ?? sub?.soundQuality ?? '').toUpperCase();
+        const type = String(sub?.subscription?.type ?? sub?.type ?? '').toUpperCase();
+        if (quality || type || typeof sub?.premiumAccess === 'boolean') {
+            const premium = sub?.premiumAccess === true || /LOSSLESS|HIFI|HI_RES|MASTER|HIGH/.test(quality) || /PLUS|HIFI|PREMIUM/.test(type);
             meta.tier = premium ? 'premium' : 'free';
-            meta.tierLabel = `Tidal ${quality}`;
+            meta.tierLabel = `Tidal ${type || quality}${sub?.premiumAccess === false ? ' (premium access off)' : ''}`;
         }
     } catch {}
     annotateToken('tidal', token, meta);
+    return meta;
 }
 
 export async function getTidalSession(ctx: RequestContext): Promise<{ countryCode: string; userId: number }> {
-    // Round-robin through the server pool first, then any caller-supplied/env
-    // token — a stale token shouldn't mask healthy ones behind it.
-    const candidates = (ctx.tokens.tidalToken ? [ctx.tokens.tidalToken] : [pickToken('tidal'), ...tokensFor('tidal', 'TIDAL_ACCESS_TOKEN')]).filter(
+    // Renew the connected OAuth session before the Bearer enters its expiry
+    // edge instead of waiting for users to hit a 401 first.
+    await ensureTidalTokenFresh();
+    const sharedAccess = await getSettingShared('tidalAccessToken').catch(() => undefined);
+    // Round-robin through the server pool first, then the latest shared
+    // auto-refreshed token and any caller-supplied/env token — a stale token
+    // shouldn't mask healthy ones behind it.
+    const candidates = (ctx.tokens.tidalToken ? [ctx.tokens.tidalToken] : [pickToken('tidal'), sharedAccess, ...tokensFor('tidal', 'TIDAL_ACCESS_TOKEN')]).filter(
         (t, i, a): t is string => !!t && a.indexOf(t) === i
     );
     if (!candidates.length) throw new Error('Tidal requires your access token — add it in Settings → Service Tokens (or TIDAL_ACCESS_TOKEN env)');
@@ -382,7 +471,10 @@ export async function resolveTidalTrack(trackId: string, quality: QualityId, ctx
             const raw = Buffer.from(info.manifest, 'base64').toString('utf8');
             if (info.manifestMimeType === 'application/vnd.tidal.bts') {
                 const m = JSON.parse(raw);
-                if (m.encryptionType && m.encryptionType !== 'NONE') continue;
+                if (m.encryptionType && m.encryptionType !== 'NONE') {
+                    lastErr = new DownloadError('entitlement', `Tidal protects this track with ${m.encryptionType} DRM; no unprotected full stream is available for this account`);
+                    continue;
+                }
                 if (m.restrictions?.length) {
                     throw new DownloadError('region', `Tidal stream restricted: ${m.restrictions.map((r: any) => r.code ?? r).join(', ')}`);
                 }
@@ -395,6 +487,10 @@ export async function resolveTidalTrack(trackId: string, quality: QualityId, ctx
                 return { url, format: (isFlac ? 'flac' : 'm4a') as 'flac' | 'm4a', direct: true };
             }
             if (info.manifestMimeType === 'application/dash+xml') {
+                if (/<ContentProtection[\s/>]/i.test(raw)) {
+                    lastErr = new DownloadError('entitlement', 'Tidal protects this track with DRM; no unprotected full stream is available for this account');
+                    continue;
+                }
                 // fMP4 DASH container — but the codec may be FLAC (ffmpeg can't
                 // remux that into mp4/ipod). Report the real codec as the format
                 // so downstream picks .flac; demuxing fMP4→flac just works.
@@ -410,6 +506,13 @@ export async function resolveTidalTrack(trackId: string, quality: QualityId, ctx
                 throw new DownloadError('region', `Tidal track ${trackId} not available in this region (subStatus 2001)`);
             }
             if (e instanceof DownloadError) throw e;
+            // Transport/server failures are not proof that a higher tier is
+            // unavailable. Descending after them would silently cache a lower
+            // quality artifact as the account's supposed maximum.
+            const status = Number(e?.response?.status ?? 0);
+            if (!status || status >= 500 || /ECONNRESET|ECONNABORTED|ETIMEDOUT|timeout|socket|fetch failed/i.test(String(e?.code ?? '') + ' ' + String(e?.message ?? ''))) {
+                throw new DownloadError('network', `Tidal quality resolution for ${aq} failed transiently: ${e?.message ?? 'network error'}`);
+            }
         }
     }
     throw lastErr ?? new Error('Tidal returned no playable stream');

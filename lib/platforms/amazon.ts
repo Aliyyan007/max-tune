@@ -1,4 +1,5 @@
 ﻿import axios from 'axios';
+import crypto from 'crypto';
 import { pickToken, admin, hydrateTokenPoolFromRedis } from '@/lib/token-pool';
 import fs from 'fs';
 import path from 'path';
@@ -493,6 +494,280 @@ async function amazonSearchAnon(query: string, limit: number): Promise<QobuzTrac
     return tracks;
 }
 
+// ------------------ direct signed mobile API (no gateway dependency) ------------------
+//
+// The hosted gateway is a single point of failure — when it is down or the JWT
+// expires unrecoverably, metadata search dies even though the exported mobile
+// session can sign Amazon's own API directly. This path implements the
+// tenzing textsearch call the Android app uses, signed with the session's ADP
+// token + device private key (RSA-SHA256 over method/path/date/body/token).
+
+function amazonMobileSession(): any | null {
+    try {
+        const raw = process.env.AMAZON_SESSION_JSON || (fs.existsSync(SESSION_FILE) ? fs.readFileSync(SESSION_FILE, 'utf-8') : '');
+        if (!raw) return null;
+        const s = JSON.parse(raw);
+        return s?.adp_token && s?.device_private_key_pem && s?.customer_id ? s : null;
+    } catch {
+        return null;
+    }
+}
+
+function amzSignedHeaders(method: string, rawPath: string, body: string, s: any): Record<string, string> {
+    const date = new Date().toISOString();
+    const data = `${method}\n${rawPath}\n${date}\n${body}\n${s.adp_token}`;
+    const sig = crypto.sign('sha256', Buffer.from(data), s.device_private_key_pem).toString('base64');
+    return {
+        'x-adp-token': s.adp_token,
+        'x-adp-alg': 'SHA256withRSA:1.0',
+        'x-adp-signature': `${sig}:${date}`
+    };
+}
+
+function amzMobileHeaders(s: any, target: string, rawPath: string, rawBody: string): Record<string, string> {
+    return {
+        'User-Agent': 'AmazonMusic/22.15.12 Android/11',
+        'android-app-version': '22.15.12',
+        'content-encoding': 'amz-1.0',
+        accept: 'application/json',
+        'accept-encoding': 'gzip',
+        'accept-charset': 'utf-8',
+        'content-type': 'application/json; charset=UTF-8',
+        'x-amz-target': target,
+        'X-Amz-Requestid': crypto.randomUUID(),
+        ...amzSignedHeaders('POST', rawPath, rawBody, s)
+    };
+}
+
+const amzCookies = (s: any): string =>
+    Object.entries(s.website_cookies ?? {}).map(([k, v]) => `${k}=${v}`).join('; ');
+
+function amzArtUrl(doc: any): string {
+    const art = doc?.artOriginal ?? doc?.art;
+    return typeof art === 'string' ? art : art?.URL ?? art?.url ?? art?.artUrl ?? '';
+}
+
+function normAmazonSearchTrack(doc: any): QobuzTrack | null {
+    if (!doc?.asin || !doc?.title) return null;
+    const artUrl = amzArtUrl(doc);
+    const artistName = doc.artistName ?? '';
+    const artistId = doc.artistAsin ?? 0;
+    const releasedAt = toEpochSeconds(doc.originalReleaseDate ?? doc.releaseDate);
+    const album = baseAlbum({
+        source: 'amazon',
+        id: String(doc.albumAsin ?? doc.asin),
+        title: String(doc.albumName ?? doc.title),
+        released_at: releasedAt,
+        release_date_original: toDateString(doc.originalReleaseDate),
+        artists: [{ id: artistId, name: artistName, roles: ['MainArtist'] }],
+        artist: { image: null, name: artistName, id: artistId, albums_count: 0 },
+        image: { small: proxiedImg(artUrl), thumbnail: proxiedImg(artUrl), large: proxiedImg(artUrl), back: null },
+        genre: amazonGenre(doc.primaryGenre),
+        ...amazonQuality(doc.contentEncoding)
+    });
+    return baseTrack({
+        source: 'amazon',
+        id: String(doc.asin),
+        title: String(doc.title),
+        duration: Number(doc.duration ?? 0) || 0,
+        track_number: Number(doc.trackNum ?? 0) || 0,
+        media_number: Number(doc.discNum ?? 1) || 1,
+        parental_warning: Boolean(doc.parentalControls?.hasExplicitLanguage),
+        isrc: doc.isrc ?? null,
+        released_at: releasedAt,
+        performer: { name: artistName || 'Unknown', id: artistId },
+        album,
+        ...amazonQuality(doc.contentEncoding),
+        streamable: true
+    });
+}
+
+// One signed round-trip returns all three catalogs — track hits carry album +
+// artist context, so search cards render without extra detail calls.
+async function amazonSearchDirect(query: string, limit: number): Promise<{ tracks: QobuzTrack[]; albums: any[]; artists: any[] } | null> {
+    const s = amazonMobileSession();
+    if (!s) return null;
+    const region = s.customer_info?.home_region ?? 'NA';
+    const tld = s.domain_tld ?? 'com';
+    const rawPath = `/${region}/api/textsearch/search/v1_1/`;
+    const spec = (type: string) => ({
+        contentRestrictions: {
+            allowedParentalControls: { hasExplicitLanguage: true },
+            assetQuality: { quality: [] },
+            contentTier: 'UNLIMITED',
+            eligibility: null
+        },
+        documentSpecs: [{ fields: ['__default', 'parentalControls.hasExplicitLanguage', 'contentTier', 'artOriginal', 'contentEncoding'], filters: null, type }],
+        label: type,
+        maxResults: Math.min(Math.max(limit, 25), 100),
+        pageToken: null,
+        topHitSpec: null
+    });
+    const body = {
+        customerIdentity: {
+            customerId: s.customer_id,
+            deviceId: s.device_serial,
+            deviceType: s.device_type,
+            musicRequestIdentityContextToken: null,
+            sessionId: '123-1234567-5555555'
+        },
+        explain: null,
+        features: {
+            spellCorrection: { accepted: null, allowCorrection: true, rejected: null },
+            spiritual: null,
+            upsell: { allowUpsellForCatalogContent: false }
+        },
+        locale: s.locale ?? 'en_US',
+        musicTerritory: s.country_code ?? 'US',
+        query,
+        queryMetadata: null,
+        resultSpecs: [spec('catalog_track'), spec('catalog_album'), spec('catalog_artist')]
+    };
+    const rawBody = JSON.stringify(body);
+    try {
+        const res = await axios.post(`https://music.amazon.${tld}${rawPath}`, rawBody, {
+            headers: { ...amzMobileHeaders(s, 'com.amazon.tenzing.textsearch.v1_1.TenzingTextSearchServiceExternalV1_1.search', rawPath, rawBody), Cookie: amzCookies(s) },
+            timeout: 20000,
+            transformResponse: (x) => x
+        });
+        const data = JSON.parse(res.data);
+        const out = { tracks: [] as QobuzTrack[], albums: [] as any[], artists: [] as any[] };
+        for (const block of data?.results ?? []) {
+            for (const hit of block?.hits ?? []) {
+                const doc = hit?.document;
+                if (!doc) continue;
+                const type = String(doc.__type ?? '');
+                if (type.includes('CatalogTrack')) {
+                    const t = normAmazonSearchTrack(doc);
+                    if (t && out.tracks.length < limit * 2) out.tracks.push(t);
+                } else if (type.includes('CatalogAlbum')) {
+                    const artUrl = amzArtUrl(doc);
+                    const alb = baseAlbum({
+                        source: 'amazon', id: String(doc.asin), title: String(doc.title ?? doc.albumName ?? ''),
+                        released_at: toEpochSeconds(doc.originalReleaseDate ?? doc.releaseDate),
+                        release_date_original: toDateString(doc.originalReleaseDate ?? doc.releaseDate),
+                        tracks_count: Number(doc.trackCount ?? doc.track_count ?? 0) || 0,
+                        artists: [{ id: doc.artistAsin ?? 0, name: doc.artistName ?? '', roles: ['MainArtist'] }],
+                        artist: { image: null, name: doc.artistName ?? '', id: doc.artistAsin ?? 0, albums_count: 0 },
+                        image: { small: proxiedImg(artUrl), thumbnail: proxiedImg(artUrl), large: proxiedImg(artUrl), back: null },
+                        genre: amazonGenre(doc.primaryGenre),
+                        ...amazonQuality(doc.contentEncoding)
+                    });
+                    if (alb.title && out.albums.length < limit * 2) out.albums.push(alb);
+                } else if (type.includes('CatalogArtist')) {
+                    const artUrl = amzArtUrl(doc);
+                    if (doc.asin && (doc.name ?? doc.artistName) && out.artists.length < limit * 2) {
+                        out.artists.push(baseArtist({
+                            source: 'amazon', id: String(doc.asin), name: String(doc.name ?? doc.artistName),
+                            image: artUrl ? { small: proxiedImg(artUrl), medium: proxiedImg(artUrl), large: proxiedImg(artUrl), extralarge: proxiedImg(artUrl), mega: proxiedImg(artUrl) } : null
+                        }));
+                    }
+                }
+            }
+        }
+        return out;
+    } catch {
+        return null;
+    }
+}
+
+// Muse lookup — the mobile app's metadata service. One signed POST returns the
+// album object with an expanded tracklist; used when the gateway is unavailable.
+async function amazonMuseLookup(asin: string): Promise<any | null> {
+    const s = amazonMobileSession();
+    if (!s) return null;
+    const region = s.customer_info?.home_region ?? 'NA';
+    const tld = s.domain_tld ?? 'com';
+    const rawPath = `/${region}/api/muse/`;
+    const body = {
+        allowedParentalControls: { hasExplicitLanguage: true },
+        asins: [asin],
+        currencyOfPreference: null,
+        customerIP: null,
+        customerId: null,
+        deviceId: s.device_serial,
+        deviceType: s.device_type,
+        features: ['ownership', 'expandTracklist', 'fullAlbumDetails', 'popularity', 'albumArtist'],
+        filters: null,
+        lang: s.locale ?? 'en_US',
+        marketplaceId: null,
+        debug: true,
+        metadataLang: null,
+        musicRequestIdentityContextToken: null,
+        musicTerritory: s.country_code ?? 'US',
+        requestedContent: 'FULL_CATALOG',
+        sessionId: null,
+        stub: null
+    };
+    const rawBody = JSON.stringify(body);
+    try {
+        const res = await axios.post(`https://music.amazon.${tld}${rawPath}`, rawBody, {
+            headers: { ...amzMobileHeaders(s, 'com.amazon.musicensembleservice.MusicEnsembleService.lookup', rawPath, rawBody), Cookie: amzCookies(s) },
+            timeout: 20000,
+            transformResponse: (x) => x
+        });
+        return JSON.parse(res.data);
+    } catch {
+        return null;
+    }
+}
+
+function amazonAlbumFromMuse(albumId: string, data: any): FetchedQobuzAlbum | null {
+    const d = (data?.albumList ?? [])[0];
+    if (!d?.asin) return null;
+    const artUrl = typeof d.image === 'string' ? d.image : amzArtUrl(d);
+    const artistName = d.artist?.name ?? d.primaryArtistName ?? '';
+    const artistId = d.artist?.asin ?? 0;
+    const releasedAt = toEpochSeconds(d.originalReleaseDate ?? d.merchantReleaseDate ?? d.streetDate);
+    const album = baseAlbum({
+        source: 'amazon',
+        id: String(albumId),
+        title: String(d.title ?? 'Amazon Album'),
+        released_at: releasedAt,
+        release_date_original: toDateString(d.originalReleaseDate ?? d.streetDate),
+        tracks_count: Number(d.trackCount ?? 0) || 0,
+        artists: [{ id: artistId, name: artistName, roles: ['MainArtist'] }],
+        artist: { image: null, name: artistName, id: artistId, albums_count: 0 },
+        image: { small: proxiedImg(artUrl), thumbnail: proxiedImg(artUrl), large: proxiedImg(artUrl), back: null },
+        genre: amazonGenre(d.genreName ?? d.primaryGenre)
+    }) as FetchedQobuzAlbum;
+    const items: QobuzTrack[] = (Array.isArray(d.tracks) ? d.tracks : []).map((t: any) => {
+        const tr = normAmazonSearchTrack({
+            asin: t.asin,
+            title: t.title,
+            artistName: t.artist?.name ?? t.primaryArtistName ?? artistName,
+            artistAsin: t.artist?.asin ?? t.albumArtistAsin ?? artistId,
+            albumName: album.title,
+            albumAsin: albumId,
+            duration: t.duration,
+            discNum: t.discNum,
+            trackNum: t.trackNum ?? (Number(t.itemIndex) + 1),
+            isrc: t.isrc,
+            originalReleaseDate: t.originalReleaseDate ?? d.originalReleaseDate,
+            parentalControls: t.parentalControls,
+            primaryGenre: t.genreName,
+            artOriginal: { URL: artUrl }
+        });
+        return tr;
+    }).filter(Boolean) as QobuzTrack[];
+    items.sort((a, b) => (a.media_number - b.media_number) || (a.track_number - b.track_number));
+    album.full = true;
+    album.tracks_count = items.length || album.tracks_count;
+    album.duration = Number(d.duration ?? 0) || items.reduce((sum, t) => sum + (t.duration ?? 0), 0);
+    if (!album.genre?.name && items[0]?.album?.genre?.name) album.genre = items[0].album.genre;
+    album.tracks = { offset: 0, limit: items.length, total: items.length, items };
+    return album;
+}
+
+// After a gateway 5xx/network failure, skip it for five minutes instead of
+// paying its timeout on every search — the direct path answers immediately.
+let amazonGatewayDownUntil = 0;
+const amazonGatewayDown = () => Date.now() < amazonGatewayDownUntil;
+const noteAmazonGatewayFailure = (e: any) => {
+    const status = e?.response?.status;
+    if (!status || status >= 500) amazonGatewayDownUntil = Date.now() + 5 * 60 * 1000;
+};
+
 // ------------------ adapter ------------------
 
 export const amazonAdapter: PlatformAdapter = {
@@ -500,7 +775,7 @@ export const amazonAdapter: PlatformAdapter = {
 
     async search(query, limit, offset, ctx, light) {
         const results = emptyResults(query);
-        const token = await amazonToken(ctx);
+        const token = amazonGatewayDown() ? '' : await amazonToken(ctx);
         if (token) {
             // account-backed catalog â€” full Amazon view incl. albums & artists
             const [tracks, albums, artists] = await Promise.allSettled([
@@ -527,7 +802,33 @@ export const amazonAdapter: PlatformAdapter = {
                 const items = collect(artists.value, normAmazonArtist, 50);
                 results.artists = { limit, offset, total: items.length, items: items.slice(offset, offset + limit) };
             }
-            if (!results.tracks.items.length && tracks.status === 'rejected') throw tracks.reason;
+            if (!results.tracks.items.length && tracks.status === 'rejected') {
+                noteAmazonGatewayFailure(tracks.reason);
+                const direct = await amazonSearchDirect(query, Math.max(limit, 25) + offset);
+                if (direct?.tracks.length) {
+                    results.tracks = { limit, offset, total: Math.max(direct.tracks.length, offset + limit + 1), items: direct.tracks.slice(offset, offset + limit) };
+                    results.albums = { limit, offset, total: direct.albums.length, items: direct.albums.slice(offset, offset + limit) };
+                    results.artists = { limit, offset, total: direct.artists.length, items: direct.artists.slice(offset, offset + limit) };
+                    return results;
+                }
+                // Last resort: anonymous catalog (geo-gated). Downloads still
+                // require account-backed resolution and fail honestly there.
+                const anon = await amazonSearchAnon(query, limit + offset).catch(() => []);
+                if (anon.length) {
+                    results.tracks = { limit, offset, total: Math.max(anon.length, offset + limit + 1), items: anon.slice(offset, offset + limit) };
+                    return results;
+                }
+                throw tracks.reason;
+            }
+            return results;
+        }
+        // No usable gateway token — prefer the direct signed mobile search when
+        // the full session export exists; it is account-backed and region-correct.
+        const directFirst = await amazonSearchDirect(query, Math.max(limit, 25) + offset);
+        if (directFirst?.tracks.length) {
+            results.tracks = { limit, offset, total: Math.max(directFirst.tracks.length, offset + limit + 1), items: directFirst.tracks.slice(offset, offset + limit) };
+            results.albums = { limit, offset, total: directFirst.albums.length, items: directFirst.albums.slice(offset, offset + limit) };
+            results.artists = { limit, offset, total: directFirst.artists.length, items: directFirst.artists.slice(offset, offset + limit) };
             return results;
         }
         // anonymous widget-template API (geo-gated)
@@ -541,9 +842,22 @@ export const amazonAdapter: PlatformAdapter = {
     },
 
     async getAlbumInfo(albumId, ctx) {
-        const token = await amazonToken(ctx);
-        if (!token) throw new Error('Amazon album details need an account token (Settings â†’ Service Tokens â†’ amz.dezalty.com)');
-        const data = await gwGet(`/albums/${encodeURIComponent(albumId)}`, {}, token);
+        const token = amazonGatewayDown() ? '' : await amazonToken(ctx);
+        let data: any = null;
+        if (token) {
+            try {
+                data = await gwGet(`/albums/${encodeURIComponent(albumId)}`, {}, token);
+            } catch (e) {
+                noteAmazonGatewayFailure(e);
+            }
+        }
+        if (!data) {
+            const muse = await amazonMuseLookup(albumId);
+            const directAlbum = muse && amazonAlbumFromMuse(albumId, muse);
+            if (directAlbum) return directAlbum;
+            if (!token) throw new Error('Amazon album details need an account token or the full mobile session export');
+            throw new Error('Amazon album details are unavailable — gateway and direct lookup both failed');
+        }
         // Gateway album detail: {asin, title, image, artist{name,asin}, explicit, genre, tracks[]}
         const album = (normAmazonAlbum(data) ?? baseAlbum({ source: 'amazon', id: albumId, title: String(data?.title ?? 'Amazon Album') })) as FetchedQobuzAlbum;
         const albumArt = album.image?.large ?? '';
@@ -569,16 +883,50 @@ export const amazonAdapter: PlatformAdapter = {
     },
 
     async getArtist(artistId, ctx, artistName) {
-        const token = await amazonToken(ctx);
+        const token = amazonGatewayDown() ? '' : await amazonToken(ctx);
         const out = emptyArtistResults();
         out.id = artistId;
+        const name = artistName?.trim() || String(artistId);
         if (!token) {
-            out.name = { display: artistName ?? 'Amazon Artist' };
+            // Direct signed mobile path — account-backed, no gateway needed.
+            const direct = await amazonSearchDirect(name, 60);
+            if (!direct || (!direct.albums.length && !direct.tracks.length)) {
+                out.name = { display: name };
+                return { artist: out };
+            }
+            const meD = direct.artists.find((a: any) => String(a.id) === String(artistId))
+                ?? direct.artists.find((a: any) => a.name?.toLowerCase() === name.toLowerCase())
+                ?? direct.artists[0];
+            const meNameD = (meD?.name ?? name).toLowerCase();
+            const byThisArtistD = (x: any) => {
+                const id = String(x?.artist?.id ?? x?.performer?.id ?? '');
+                const an = String(x?.artist?.name ?? x?.performer?.name ?? '').toLowerCase();
+                return id === String(artistId) || (meNameD && an === meNameD);
+            };
+            let albumsD = direct.albums.filter((a: any) => byThisArtistD(a));
+            if (!albumsD.length) albumsD = direct.albums;
+            const tracksD = direct.tracks.filter((t: any) => byThisArtistD(t));
+            // direct album search nodes carry no duration/count — enrich via
+            // muse, bounded: big discographies must answer in seconds, so only
+            // the first page-worth gets detail enrichment.
+            await mapLimit(albumsD.slice(0, 15), 6, async (a: any) => {
+                const det = amazonAlbumFromMuse(String(a.id), await amazonMuseLookup(String(a.id)));
+                if (det) {
+                    a.duration = det.duration;
+                    a.tracks_count = det.tracks_count || a.tracks_count;
+                    if (!a.released_at && det.released_at) a.released_at = det.released_at;
+                }
+            });
+            out.name = { display: meD?.name ?? name };
+            if (meD?.image) out.image = meD.image;
+            out.albums_count = albumsD.length;
+            out.top_tracks = tracksD.slice(0, 10);
+            out.releases.album = { has_more: false, items: albumsD.filter((a: any) => (a.tracks_count ?? 99) > 3) };
+            out.releases.epSingle = { has_more: false, items: albumsD.filter((a: any) => (a.tracks_count ?? 99) <= 3) };
             return { artist: out };
         }
         // /artists/{asin} is unfinished upstream (returns nulls) — the card supplies the name;
         // search by it, then keep only releases/tracks whose artist id is this asin
-        const name = artistName?.trim() || String(artistId);
         const [artistSearch, albums2, tracks2] = await Promise.allSettled([
             gwGet('/search', { query: name, content_type: 'artist', max_results: 50 }, token),
             gwGet('/search', { query: name, content_type: 'album', max_results: 100 }, token),

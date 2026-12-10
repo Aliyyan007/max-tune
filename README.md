@@ -1,6 +1,6 @@
-# MaxTune — multi-platform music downloader
+# Max Tune — multi-platform music downloader
 
-Fork of [Qobuz-DL](https://github.com/QobuzDL/Qobuz-DL) extended to six providers behind one adapter layer, normalized into the same UI and metadata model.
+Max Tune is built and maintained by **Aliyyan**. It is a substantial multi-platform evolution of the original open-source [Qobuz-DL](https://github.com/QobuzDL/Qobuz-DL) project created by FarmzDev and the upstream contributors; their work provided the initial foundation. This repository extends that foundation to six providers behind one adapter layer, normalized into the same UI and metadata model.
 
 > [!IMPORTANT]
 > This repository does not contain copyrighted material. Downloads use provider-controlled delivery paths and must only be initiated by the account/token owner for content that account is entitled to access. The project does not bypass entitlement, region, or subscription restrictions.
@@ -105,7 +105,7 @@ The verification suite exercises metadata, downloads, ffprobe container/artwork 
 ## Docker
 
 ```bash
-docker build -t qobuz-dl .
+docker build -t max-tune .
 docker compose up -d
 ```
 

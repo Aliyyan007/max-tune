@@ -1,11 +1,17 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import { Readable } from 'stream';
+import { pipeline } from 'stream/promises';
 import { annotateToken, getSetting, pickToken } from '@/lib/token-pool';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
 import os from 'os';
 import ffmpegPath from 'ffmpeg-static';
+import { amazonSegmentRanges } from '@/lib/amazon-ranges';
+import { scanFileDecode } from '@/lib/audio-decode-validation';
+import { configuredAppleWrapperUrls, tryAcquireWrapperLease, type WrapperLease } from '@/lib/apple-wrapper-registry';
+import { fetchWrapperJson, openWrapperProxy, type AppleWrapperEndpoint, type WrapperProxyHandle } from '@/lib/apple-wrapper-client';
+import { AccountCapacityError, accountCapacityPollMs } from '@/lib/account-scheduler';
 
 export type NativeResult = { file: string; size: number; format: string };
 
@@ -76,8 +82,12 @@ export function runNativeToolFull(
             timedOut = true;
             proc.kill('SIGKILL');
         }, timeoutMs);
-        proc.stdout.on('data', (d) => (out += d.toString()));
-        proc.stderr.on('data', (d) => (err += d.toString()));
+        // Long amdl runs can emit one progress line per fragment. Keep enough
+        // trailing output for the JSON result/error, but never let a chatty
+        // child grow the worker heap without bound.
+        const capLog = (cur: string, d: any) => (cur + d.toString()).slice(-262144);
+        proc.stdout.on('data', (d) => (out = capLog(out, d)));
+        proc.stderr.on('data', (d) => (err = capLog(err, d)));
         proc.on('error', (e) => {
             clearTimeout(kill);
             reject(new Error(`${path.basename(cmd)} failed to start: ${e.message}`));
@@ -520,6 +530,24 @@ export async function streamSpotifyNative(
     throw lastErr;
 }
 
+function largestFileSize(dir: string): number {
+    let best = 0;
+    const walk = (d: string, depth = 0) => {
+        if (depth > 4) return;
+        for (const e of fs.readdirSync(d, { withFileTypes: true })) {
+            const p = path.join(d, e.name);
+            try {
+                if (e.isDirectory()) walk(p, depth + 1);
+                else best = Math.max(best, fs.statSync(p).size);
+            } catch {}
+        }
+    };
+    try {
+        walk(dir);
+    } catch {}
+    return best;
+}
+
 function findAudioFile(dir: string): { file: string; size: number } | null {
     const candidates: string[] = [];
     const walk = (d: string) => {
@@ -573,6 +601,26 @@ async function appleStorefront(mediaToken: string): Promise<string> {
     return data?.data?.[0]?.id ?? 'us';
 }
 
+// amp-api exposes delivery traits that the public catalog endpoint omits
+// (lossless / hi-res-lossless / lossy-stereo). They tell us which renditions
+// Apple advertises, but not whether the emitted bitstream is undamaged — decode
+// validation remains mandatory. Null means unknown, never proof of lossy-only.
+async function appleAudioTraits(id: string, storefront: string, mediaToken: string): Promise<Set<string> | null> {
+    try {
+        const jwt = await appleDevToken();
+        const res = await fetch(`https://amp-api.music.apple.com/v1/catalog/${storefront}/songs/${id}`, {
+            headers: { Authorization: `Bearer ${jwt}`, 'Media-User-Token': mediaToken, 'User-Agent': 'Mozilla/5.0', Origin: 'https://music.apple.com' },
+            signal: AbortSignal.timeout(8000)
+        });
+        if (!res.ok) return null;
+        const data = await res.json().catch(() => null);
+        const traits = (data?.data?.[0]?.attributes?.audioTraits ?? []).map((x: any) => String(x).toLowerCase());
+        return traits.length ? new Set(traits) : null;
+    } catch {
+        return null;
+    }
+}
+
 // True when the file head is an ISO-BMFF audio container (ALAC/AAC .m4a/.mp4).
 function isM4aMagic(file: string): boolean {
     try {
@@ -586,6 +634,51 @@ function isM4aMagic(file: string): boolean {
     }
 }
 
+function probeAlacSampleRate(file: string): Promise<number> {
+    return new Promise((resolve) => {
+        const p = spawn(ffmpegBin(), ['-hide_banner', '-i', file], { windowsHide: true });
+        let err = '';
+        p.stderr.on('data', (d) => (err += d.toString()));
+        p.on('close', () => resolve(Number(err.match(/Audio:\s*alac[^,\n]*,\s*(\d+)\s*Hz/i)?.[1] ?? 0)));
+        p.on('error', () => resolve(0));
+        setTimeout(() => {
+            try {
+                p.kill('SIGKILL');
+            } catch {}
+        }, 10000).unref?.();
+    });
+}
+
+// Proven-corrupt Apple renditions are remembered for a bounded period. Without
+// this, every repeat of a track like Indila — Love Story pays for two complete
+// 30MB+ ALAC downloads and two full decode scans before the AAC fallback. The
+// marker is intentionally per adamId+quality and expires; it is corruption
+// evidence, not a permanent quality entitlement decision.
+const APPLE_BAD_RENDITION_TTL_S = 24 * 3600;
+const appleBadRenditionMem = new Map<string, number>();
+const appleBadRenditionKey = (adamId: string, quality: string) => `apple:badrendition:${adamId}:${quality}`;
+
+async function isAppleRenditionBad(adamId: string, quality: string): Promise<boolean> {
+    const key = appleBadRenditionKey(adamId, quality);
+    const memAt = appleBadRenditionMem.get(key) ?? 0;
+    if (memAt && Date.now() - memAt < APPLE_BAD_RENDITION_TTL_S * 1000) return true;
+    try {
+        const { cmd, queueEnabled } = await import('@/lib/queue');
+        return queueEnabled() ? !!(await cmd('GET', key).catch(() => null)) : false;
+    } catch {
+        return false;
+    }
+}
+
+async function markAppleRenditionBad(adamId: string, quality: string): Promise<void> {
+    const key = appleBadRenditionKey(adamId, quality);
+    appleBadRenditionMem.set(key, Date.now());
+    try {
+        const { cmd, queueEnabled } = await import('@/lib/queue');
+        if (queueEnabled()) await cmd('SET', key, String(Date.now()), 'EX', APPLE_BAD_RENDITION_TTL_S).catch(() => null);
+    } catch {}
+}
+
 // Apple Music via amdl.exe — needs a running wrapper-lite service (user supplies Apple native
 // libraries) plus the account's media-user-token. Produces ALAC/AAC from Apple's own CDN.
 // Never crosses to another platform: region misses are remapped to the wrapper's
@@ -594,70 +687,126 @@ function isM4aMagic(file: string): boolean {
 export async function downloadAppleNative(
     adamId: string,
     quality: 'alac-hi' | 'alac' | 'aac',
-    tokens: { appleMediaToken?: string; appleWrapper?: string; isrc?: string; title?: string; artist?: string; signal?: AbortSignal }
+    tokens: { appleMediaToken?: string; appleWrapper?: string; isrc?: string; title?: string; artist?: string; signal?: AbortSignal; onProgress?: (bytes: number) => void }
 ): Promise<NativeResult> {
     const mediaToken = tokens.appleMediaToken || pickToken('apple') || process.env.APPLE_MEDIA_USER_TOKEN;
     if (!mediaToken) throw new Error('Apple Music requires a media-user-token — configure one in the admin panel');
     // Windows dev uses amdl.exe; Render/Linux workers carry the ELF build as bin/amdl
     const amdl = [path.join(process.cwd(), 'bin', 'amdl.exe'), path.join(process.cwd(), 'bin', 'amdl')].find((p) => fs.existsSync(p));
     if (!amdl) throw new Error('bin/amdl[.exe] missing');
-    // Wrapper endpoints accept a comma-separated list — each instance may hold a
-    // different-region Apple account, so probing the set covers more storefronts.
-    // A request-supplied wrapper URL is otherwise a blind-SSRF primitive in a
-    // multi-user deployment; production ignores it unless the operator explicitly
-    // opts in with ALLOW_USER_APPLE_WRAPPER=1. Admin/env-configured wrappers are
-    // trusted operator infrastructure.
+    // Wrapper endpoints accept comma/JSON/numbered env formats. Registered
+    // decryptors carry auth/TLS/max-concurrency metadata; static endpoints use
+    // the fleet key when one is configured. Request-supplied URLs stay blocked
+    // in production unless the operator explicitly opts in (blind SSRF guard).
     const allowUserWrapper = process.env.ALLOW_USER_APPLE_WRAPPER === '1' || process.env.NODE_ENV !== 'production';
-    const configuredWrapper = getSetting('appleWrapperUrl') || process.env.APPLE_WRAPPER_URL || 'http://127.0.0.1:12340';
-    const wrapperList = ((allowUserWrapper && tokens.appleWrapper) || configuredWrapper)
+    const staticWrapperUrls = configuredAppleWrapperUrls(getSetting('appleWrapperUrl'));
+    const userWrapperUrls = String(tokens.appleWrapper ?? '')
         .split(',')
-        .map((u) => u.trim().replace(/\/$/, ''))
-        .filter((u) => {
-            try {
-                const parsed = new URL(u);
-                return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && !parsed.username && !parsed.password;
-            } catch {
-                return false;
-            }
-        });
-    type Wrapper = { url: string; regions: string[] };
-    // probe all wrappers in parallel — sequential /status checks put N×20s on
-    // the critical path when a wrapper is down (common: local wrapper off)
+        .map((u) => u.trim().replace(/\/+$/, ''))
+        .filter((u) => /^https?:\/\//.test(u));
+    const wrapperList = allowUserWrapper && userWrapperUrls.length ? userWrapperUrls : staticWrapperUrls;
+    type Wrapper = AppleWrapperEndpoint & { url: string; regions: string[]; source?: string };
+    const staticMaxConcurrency = Math.max(1, Math.min(8, Number(process.env.APPLE_WRAPPER_MAX_CONCURRENCY ?? 1) || 1));
+
+    // Probe all wrappers in parallel — sequential /status checks put N×20s on
+    // the critical path when a wrapper is down.
     const wrappers: Wrapper[] = (
         await Promise.all(
             wrapperList.map(async (u) => {
+                const endpoint: Wrapper = { url: u, regions: [], maxConcurrency: staticMaxConcurrency, source: 'static' };
                 try {
-                    // TCG/QEMU wrappers on shared vCPUs burst past 8s — give a remote
-                    // instance room before counting it out (inconclusive != locked).
-                    const r = await fetch(`${u}/status`, { signal: AbortSignal.timeout(20000) });
-                    const j = await r.json().catch(() => null);
-                    return { url: u, regions: (j?.data?.regions ?? []).map((x: string) => String(x).toLowerCase()) } as Wrapper;
+                    const probe = await fetchWrapperJson(endpoint, '/status', 20000);
+                    const regions = (probe.json?.data?.regions ?? []).map((x: string) => String(x).toLowerCase());
+                    return { ...endpoint, regions } as Wrapper;
                 } catch {
                     return null;
                 }
             })
         )
     ).filter((w): w is Wrapper => !!w);
-    if (!wrappers.length) throw new Error('Apple wrapper-lite is not reachable — start wrapper-lite-qemu.exe first, then retry');
 
-    // find which wrapper can serve an adamId — returns the wrapper, 'no' when
-    // every wrapper definitively rejected it, or null when probes were
-    // inconclusive (TCG guests can be slow — don't misreport timeouts as locks).
-    const wrapperFor = async (id: string): Promise<Wrapper | 'no' | null> => {
+    // Registered decryptors join automatically through the authenticated fleet
+    // API. Verify reachability from this worker once; registry freshness alone
+    // does not prove this network path works.
+    try {
+        const { listRegisteredWrappers } = await import('@/lib/apple-wrapper-registry');
+        const registered = await listRegisteredWrappers();
+        const known = new Set(wrappers.map((w) => w.url));
+        for (const r of registered) {
+            const endpoint: Wrapper = {
+                url: r.url,
+                regions: r.regions,
+                authRequired: r.authRequired,
+                tlsFingerprint: r.tlsFingerprint,
+                maxConcurrency: r.maxConcurrency ?? 1,
+                source: 'registered'
+            };
+            if (known.has(r.url)) {
+                const existing = wrappers.find((w) => w.url === r.url);
+                if (existing) Object.assign(existing, endpoint, { source: 'static+registered' });
+                continue;
+            }
+            try {
+                const probe = await fetchWrapperJson(endpoint, '/status', 15000);
+                if (probe.status >= 400) continue;
+                const regions = (probe.json?.data?.regions ?? endpoint.regions ?? []).map((x: string) => String(x).toLowerCase());
+                wrappers.push({ ...endpoint, regions: regions.length ? regions : endpoint.regions });
+                known.add(r.url);
+            } catch {}
+        }
+    } catch {}
+    if (!wrappers.length) throw new Error('Apple wrapper-lite is not reachable — start or register a decryptor first, then retry');
+
+    // Idle wrappers probe first. Correctness still comes from the atomic lease
+    // acquisition below; this ordering merely avoids obvious contention.
+    let busyUrls = new Set<string>();
+    try {
+        const { annotateWrapperLoad } = await import('@/lib/apple-wrapper-registry');
+        busyUrls = new Set((await annotateWrapperLoad(wrappers)).filter((w) => w.busy).map((w) => w.url));
+    } catch {}
+    const byLoadOrder = [...wrappers].sort((a, b) => {
+        const ab = busyUrls.has(a.url) ? 1 : 0;
+        const bb = busyUrls.has(b.url) ? 1 : 0;
+        return ab - bb || wrappers.indexOf(a) - wrappers.indexOf(b);
+    });
+
+    // Probe serveability. The probe itself is lightweight; the heavyweight
+    // decryption slot is leased atomically after candidates are known.
+    const probeWrapperFor = async (id: string): Promise<{ serving: Wrapper[]; inconclusive: Wrapper[]; definitiveNo: number }> => {
         const results = await Promise.all(
-            [...wrappers]
-                .sort(() => Math.random() - 0.5)
-                .map(async (w) => {
-                    const r = await fetch(`${w.url}/m3u8?adamId=${id}`, { signal: AbortSignal.timeout(25000) }).catch(() => null);
-                    const j = await r?.json().catch(() => null);
-                    return { w, ok: j?.code === 0, inconclusive: !j };
-                })
+            byLoadOrder.map(async (w) => {
+                try {
+                    const probe = await fetchWrapperJson(w, `/m3u8?adamId=${encodeURIComponent(id)}`, 25000);
+                    return { w, ok: probe.json?.code === 0, inconclusive: !probe.json };
+                } catch {
+                    return { w, ok: false, inconclusive: true };
+                }
+            })
         );
-        return results.find((r) => r.ok)?.w ?? (results.some((r) => r.inconclusive) ? null : 'no');
+        return {
+            serving: results.filter((r) => r.ok).map((r) => r.w),
+            inconclusive: results.filter((r) => !r.ok && r.inconclusive).map((r) => r.w),
+            definitiveNo: results.filter((r) => !r.ok && !r.inconclusive).length
+        };
     };
 
     const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'amdl-'));
+    let wrapperLease: WrapperLease | null = null;
+    let wrapperProxy: WrapperProxyHandle | null = null;
+    const releaseLease = () => {
+        const lease = wrapperLease;
+        wrapperLease = null;
+        if (lease) void lease.release().catch(() => false);
+    };
     const cleanupWork = () => {
+        try {
+            releaseLease();
+        } catch {}
+        try {
+            const proxy = wrapperProxy;
+            wrapperProxy = null;
+            if (proxy) void proxy.close().catch(() => {});
+        } catch {}
         try {
             fs.rmSync(workDir, { recursive: true, force: true });
         } catch {}
@@ -745,28 +894,73 @@ export async function downloadAppleNative(
     // Preflight the requested adamId; on miss OR inconclusive probe, remap into
     // a wrapper-serveable id. Never proceed with a known-bad id.
     let useId = String(adamId);
-    let chosen: Wrapper | 'no' | null = await wrapperFor(useId);
-    if (chosen === 'no' || chosen === null) {
+    let probe = await probeWrapperFor(useId);
+    if (!probe.serving.length) {
         const candidates = await collectRegionCandidates(useId);
         for (const cid of candidates) {
-            const w = await wrapperFor(cid);
-            if (w && w !== 'no') {
+            const remapped = await probeWrapperFor(cid);
+            if (remapped.serving.length) {
                 useId = cid;
-                chosen = w;
+                probe = remapped;
                 break;
             }
         }
-        // definitive miss after remapping → honest region error. Inconclusive
-        // (chosen === null) falls through — TCG wrappers sometimes time out
-        // /m3u8 but still serve /key during the amdl run.
-        if (chosen === 'no') {
+        if (!probe.serving.length && !probe.inconclusive.length) {
             cleanupWork();
             throw new Error(
                 `track not available in the wrapper storefront (${wrapperStorefronts.join(',') || storefront}) — region-locked or removed from Apple Music`
             );
         }
     }
-    const activeWrapper = chosen && typeof chosen === 'object' ? chosen : wrappers[0];
+
+    // Correct fleet behavior: never silently use a busy wrapper. Try every
+    // serveable/inconclusive candidate in load order; if all slots are owned,
+    // return a capacity error so the queue defers this job instead of piling
+    // multiple decrypt sessions onto one Apple account.
+    const leaseCandidates: Wrapper[] = [];
+    for (const w of [...probe.serving, ...probe.inconclusive]) {
+        if (!leaseCandidates.some((x) => x.url === w.url)) leaseCandidates.push(w);
+    }
+    if (!leaseCandidates.length && byLoadOrder[0]) leaseCandidates.push(byLoadOrder[0]);
+
+    let activeWrapper: Wrapper | null = null;
+    let waitMs = 0;
+    let leaseError: any = null;
+    const leaseHolder = `wrapper:${(tokens as any).jobId ?? 'direct'}:${crypto.randomBytes(6).toString('hex')}`;
+    for (const candidate of leaseCandidates) {
+        try {
+            const acquired = await tryAcquireWrapperLease({
+                url: candidate.url,
+                holder: leaseHolder,
+                maxConcurrency: candidate.maxConcurrency ?? 1
+            });
+            if (acquired.status === 'acquired') {
+                activeWrapper = candidate;
+                wrapperLease = acquired.lease;
+                break;
+            }
+            waitMs = waitMs ? Math.min(waitMs, acquired.retryAfterMs) : acquired.retryAfterMs;
+        } catch (e) {
+            leaseError = e;
+            break;
+        }
+    }
+    if (!activeWrapper) {
+        cleanupWork();
+        if (leaseError) throw leaseError;
+        throw new AccountCapacityError('Apple decryptor', accountCapacityPollMs(waitMs));
+    }
+
+    // amdl cannot authenticate or TLS-pin by itself, so protected remote
+    // wrappers are reached through a short-lived loopback proxy. The generated
+    // config below uses proxy.url rather than exposing unauthenticated access
+    // outside the worker host.
+    try {
+        wrapperProxy = await openWrapperProxy(activeWrapper);
+    } catch (e) {
+        cleanupWork();
+        throw e;
+    }
     // the serving wrapper's region drives storefront + lookup — a us-region
     // wrapper needs us-catalog URLs even when the account storefront is pk
     const useStorefront = activeWrapper.regions?.[0] || storefront;
@@ -806,7 +1000,7 @@ export async function downloadAppleNative(
         // destroy the native ALAC/AAC .m4a the rest of the pipeline expects.
         const config = [
             'general:',
-            `  lite-server: "${activeWrapper.url}"`,
+            `  lite-server: "${wrapperProxy?.url ?? activeWrapper.url}"`,
             `  media-user-token: "${mediaToken}"`,
             `  storefront: "${useStorefront}"`,
             `  max-memory-limit: ${AMDL_MAX_MEMORY_LIMIT_MB}`,
@@ -826,13 +1020,13 @@ export async function downloadAppleNative(
             '  keep-original: true',
             ''
         ].join('\n');
-        const cfgPath = path.join(workDir, 'config.yaml');
+        const cfgPath = path.join(workDir, `config-${q}.yaml`);
         fs.writeFileSync(cfgPath, config, { mode: 0o600 });
         return cfgPath;
     };
 
     // Parse amdl --json success payload → absolute audio path (never .json/.lrc).
-    const pickAudioFromOutput = (stdout: string): { file: string; size: number } | null => {
+    const pickAudioFromOutput = (stdout: string, q: 'alac-hi' | 'alac' | 'aac'): { file: string; size: number } | null => {
         const arrMatch = stdout.match(/\[\s*\{[\s\S]*\}\s*\]/);
         if (arrMatch) {
             try {
@@ -845,7 +1039,8 @@ export async function downloadAppleNative(
                 }
             } catch {}
         }
-        return findAudioFile(workDir);
+        const scoped = path.join(workDir, q === 'aac' ? 'aac' : 'alac');
+        return fs.existsSync(scoped) ? findAudioFile(scoped) : null;
     };
 
     // amdl's exit-on-error means a transient CDN reset kills a whole run —
@@ -853,25 +1048,53 @@ export async function downloadAppleNative(
     // (still Apple .m4a — never another platform).
     const AMDL_RETRYABLE =
         /wsarecv|forcibly closed|ECONNRESET|ECONNABORTED|ETIMEDOUT|i\/o timeout|unexpected EOF|read fragment|stream error|connection reset|failed to get token|decode mdat|Failed to run v4|TLS handshake|broken pipe/i;
-    const qualityLadder: Array<'alac-hi' | 'alac' | 'aac'> =
+    const requestedLadder: Array<'alac-hi' | 'alac' | 'aac'> =
         quality === 'aac' ? ['aac'] : quality === 'alac' ? ['alac', 'aac'] : ['alac-hi', 'alac', 'aac'];
 
-    let found: { file: string; size: number } | null = null;
-    let lastErr = '';
-    for (const q of qualityLadder) {
-        // wipe previous partials between quality tiers
-        for (const sub of ['alac', 'aac', 'atmos']) {
-            const p = path.join(workDir, sub);
-            if (fs.existsSync(p)) fs.rmSync(p, { recursive: true, force: true });
+    // Metadata-aware ladder: amp-api's audioTraits can prove that a recording
+    // has no lossless rendition, or that it is standard-lossless rather than
+    // hi-res. That avoids needless amdl runs. It cannot prove bitstream health,
+    // so a lossless advertisement still requires decode validation.
+    const traits = quality === 'aac' ? null : await appleAudioTraits(useId, useStorefront, mediaToken);
+    let qualityLadder = requestedLadder;
+    if (traits) {
+        const hasHiRes = traits.has('hi-res-lossless');
+        const hasLossless = hasHiRes || traits.has('lossless');
+        if (!hasLossless) {
+            qualityLadder = ['aac'];
+            console.warn(`[apple] ${useId}: audioTraits advertise lossy-only; using AAC directly`);
+        } else if (!hasHiRes && qualityLadder.includes('alac-hi')) {
+            qualityLadder = qualityLadder.filter((q) => q !== 'alac-hi');
+            console.warn(`[apple] ${useId}: audioTraits advertise standard lossless only; skipping redundant hi-res probe`);
         }
+    }
+
+    type AmdlQuality = 'alac-hi' | 'alac' | 'aac';
+    type QualityResult = {
+        picked: { file: string; size: number } | null;
+        error: string;
+        corruptPersistent?: boolean;
+        alacRate?: number;
+    };
+
+    const runQuality = async (
+        q: AmdlQuality,
+        signal: AbortSignal | undefined,
+        hooks: { onFirstCorrupt?: () => void } = {}
+    ): Promise<QualityResult> => {
+        // alac-hi and alac share amdl's alac output directory; AAC is separate,
+        // which allows the speculative fallback to run beside an ALAC retry.
+        const outSub = path.join(workDir, q === 'aac' ? 'aac' : 'alac');
+        if (fs.existsSync(outSub)) fs.rmSync(outSub, { recursive: true, force: true });
         const cfgPath = writeConfig(q);
         const args = ['-c', cfgPath, '--json', ...(q === 'aac' ? ['--aac'] : []), trackUrl];
-        // Two attempts per quality are enough: the quality ladder itself is the
-        // next tier of retry. Burning four equal-quality retries on a repeatable
-        // CDN/HTTP2 failure previously consumed the whole resolver deadline
-        // before alac/aac ever got a chance.
-        for (let attempt = 0; attempt < 2; attempt++) {
-            if (tokens.signal?.aborted) throw new Error('cancelled');
+        let qualityErr = '';
+
+        // Retry transient network failures per quality — remote TCG wrappers
+        // flake mid-decrypt often enough that a single retry is not enough,
+        // but the quality ladder itself is the next tier of retry so cap at 3.
+        for (let attempt = 0; attempt < 3; attempt++) {
+            if (signal?.aborted) throw new Error('cancelled');
             if (attempt) await sleep(800 * attempt);
             const childRef: { p?: any } = {};
             const killOnAbort = () => {
@@ -879,7 +1102,13 @@ export async function downloadAppleNative(
                     childRef.p?.kill?.('SIGKILL');
                 } catch {}
             };
-            tokens.signal?.addEventListener('abort', killOnAbort, { once: true });
+            signal?.addEventListener('abort', killOnAbort, { once: true });
+            const progressTimer = tokens.onProgress
+                ? setInterval(() => {
+                      const bytes = largestFileSize(workDir);
+                      if (bytes > 0) tokens.onProgress?.(bytes);
+                  }, 700)
+                : null;
             let run: { out: string; err: string; code: number | null };
             try {
                 // Apple's CDN intermittently terminates long Go HTTP/2 streams
@@ -889,37 +1118,123 @@ export async function downloadAppleNative(
                 const godebug = [process.env.GODEBUG, 'http2client=0'].filter(Boolean).join(',');
                 run = await runNativeToolFull(amdl, args, { GODEBUG: godebug }, TIMEOUT_MS, childRef);
             } finally {
+                if (progressTimer) clearInterval(progressTimer);
                 try {
-                    tokens.signal?.removeEventListener('abort', killOnAbort);
+                    signal?.removeEventListener('abort', killOnAbort);
                 } catch {}
             }
-            if (tokens.signal?.aborted) {
-                const reason = (tokens.signal.reason as any)?.message;
+            if (signal?.aborted) {
+                const reason = (signal.reason as any)?.message;
                 throw new Error(reason || 'cancelled');
             }
             const { out: o, err, code } = run;
             // Non-zero exits can leave a playable-looking truncated MP4 behind.
             // Never accept it as a successful full track — treat the run as failed
             // and let the retry/quality ladder decide whether it was transient.
-            const picked = code === 0 ? pickAudioFromOutput(o) : null;
-            if (picked && isM4aMagic(picked.file)) {
-                found = picked;
-                break;
+            const picked = code === 0 ? pickAudioFromOutput(o, q) : null;
+            if (picked && isM4aMagic(picked.file) && picked.size > 10_000) {
+                // amdl/alac-fix can still emit a structurally plausible MP4 whose
+                // ALAC packets are damaged (the Love Story incident: a full-length
+                // file that turned into thousands of decode errors mid-track).
+                // Validate BEFORE accepting this quality tier. Otherwise the outer
+                // pipeline rejects the artifact after amdl has already committed to
+                // ALAC, retries the same broken rendition forever, and never tests
+                // whether AAC is the best valid Apple rendition.
+                const scan = process.env.DECODE_VALIDATE === '0'
+                    ? { verdict: 'inconclusive' as const }
+                    : await scanFileDecode(picked.file, ffmpegBin(), { timeoutMs: Math.min(TIMEOUT_MS, 180_000) });
+                if (scan.verdict !== 'corrupt') return { picked, error: '' };
+
+                qualityErr = `decode validation failed for ${q}: ${scan.detail ?? 'bitstream damage'}`;
+                console.warn(`[apple] amdl ${q} attempt ${attempt + 1} produced corrupt audio: ${sanitizeToolLog(qualityErr)}`);
+                const alacRate = q === 'alac-hi' && attempt === 1 ? await probeAlacSampleRate(picked.file) : 0;
+                try {
+                    fs.unlinkSync(picked.file);
+                } catch {}
+                // One reproduction protects against transient wrapper/fragment
+                // damage. As soon as the first corruption is proven, the AAC
+                // fallback starts in parallel; if the ALAC retry also fails,
+                // AAC is usually already finished instead of starting from zero.
+                if (attempt === 0) {
+                    hooks.onFirstCorrupt?.();
+                    continue;
+                }
+                await markAppleRenditionBad(useId, q);
+                return { picked: null, error: qualityErr, corruptPersistent: true, alacRate };
             }
-            // amdl sometimes writes the file but truncates JSON — trust the workdir
-            const scanned = code === 0 ? findAudioFile(workDir) : null;
-            if (scanned && isM4aMagic(scanned.file) && scanned.size > 10_000) {
-                found = scanned;
-                break;
-            }
-            lastErr = (err.trim() || o.trim() || `amdl exit code ${code}`).slice(-800);
-            console.warn(`[apple] amdl ${q} attempt ${attempt + 1} failed: ${sanitizeToolLog(lastErr)}`);
-            const hiResAssetStall = q === 'alac-hi' && /decode mdat pos \d+: response timed out/i.test(lastErr);
+            qualityErr = (err.trim() || o.trim() || `amdl exit code ${code}`).slice(-800);
+            console.warn(`[apple] amdl ${q} attempt ${attempt + 1} failed: ${sanitizeToolLog(qualityErr)}`);
+            const hiResAssetStall = q === 'alac-hi' && /decode mdat pos \d+: response timed out/i.test(qualityErr);
             if (hiResAssetStall) break;
-            if (!AMDL_RETRYABLE.test(lastErr) && attempt >= 1) break; // non-network after a retry → next quality
-            if (!AMDL_RETRYABLE.test(lastErr) && attempt === 0) break;
+            if (!AMDL_RETRYABLE.test(qualityErr) && attempt >= 1) break; // non-network after a retry → next quality
+            if (!AMDL_RETRYABLE.test(qualityErr) && attempt === 0) break;
         }
-        if (found) break;
+        return { picked: null, error: qualityErr || `amdl ${q} produced no audio` };
+    };
+
+    type AacPrefetch = { promise: Promise<QualityResult>; ctl: AbortController };
+    const aacPrefetchBox: { current: AacPrefetch | null } = { current: null };
+    const startAacPrefetch = () => {
+        if (aacPrefetchBox.current || !qualityLadder.includes('aac') || tokens.signal?.aborted) return;
+        const ctl = new AbortController();
+        const propagate = () => ctl.abort((tokens.signal as any)?.reason);
+        tokens.signal?.addEventListener('abort', propagate, { once: true });
+        const promise = (async () => {
+            try {
+                return await runQuality('aac', ctl.signal);
+            } catch (e: any) {
+                return { picked: null, error: e?.message || 'AAC prefetch failed' };
+            } finally {
+                try {
+                    tokens.signal?.removeEventListener('abort', propagate);
+                } catch {}
+            }
+        })();
+        aacPrefetchBox.current = { promise, ctl };
+        console.warn(`[apple] ${useId}: first ALAC corruption detected — warming AAC fallback in parallel`);
+    };
+
+    let found: { file: string; size: number } | null = null;
+    let lastErr = '';
+    let skipStandardAlac = false;
+    for (const q of qualityLadder) {
+        if (q === 'alac' && skipStandardAlac) {
+            lastErr = 'standard ALAC skipped because the identical 44.1kHz hi-res ALAC rendition already failed decode validation twice';
+            console.warn(`[apple] ${useId}: skipping redundant standard ALAC after 44.1kHz alac-hi corruption`);
+            continue;
+        }
+        if (await isAppleRenditionBad(useId, q)) {
+            lastErr = `${q} previously failed decode validation for this recording — skipping directly to the next valid Apple rendition`;
+            console.warn(`[apple] ${useId}: ${lastErr}`);
+            continue;
+        }
+
+        const prefetch = q === 'aac' ? aacPrefetchBox.current : null;
+        const result = prefetch
+            ? await prefetch.promise
+            : await runQuality(q, tokens.signal, { onFirstCorrupt: q !== 'aac' ? startAacPrefetch : undefined });
+        if (prefetch) aacPrefetchBox.current = null;
+        if (tokens.signal?.aborted) {
+            const reason = (tokens.signal.reason as any)?.message;
+            throw new Error(reason || 'cancelled');
+        }
+        if (result.error) lastErr = result.error;
+        if (result.corruptPersistent && q === 'alac-hi' && result.alacRate && result.alacRate <= 44100) {
+            skipStandardAlac = true;
+            await markAppleRenditionBad(useId, 'alac');
+        }
+        if (result.picked) {
+            found = result.picked;
+            break;
+        }
+    }
+
+    // Never leave a speculative child running while the shared work directory is
+    // deleted. If ALAC won the race, the fallback is waste and is cancelled;
+    // its partial output is then removed with the work dir.
+    if (aacPrefetchBox.current) {
+        aacPrefetchBox.current.ctl.abort(new Error('AAC fallback no longer needed'));
+        await aacPrefetchBox.current.promise;
     }
 
     if (!found) {
@@ -1003,8 +1318,8 @@ function pickAmazonStream(streams: AmazonStream[], requested: string): AmazonStr
         Medium: ['SD', 'HD', 'UHD'],
         Low: ['SD', 'HD', 'UHD'],
         Free: ['SD', 'HD', 'UHD'],
-        Atmos_EC_3: ['EC3'],
-        Atmos_AC_4: ['AC4']
+        'Atmos_EC-3': ['EC3'],
+        'Atmos_AC-4': ['AC4']
     };
     const order = pref[requested] ?? ['HD', 'UHD', 'SD'];
     for (const tier of order) {
@@ -1021,9 +1336,7 @@ async function fetchAmazonStream(stream: AmazonStream, dest: string): Promise<nu
     const axios = (await import('axios')).default;
     if (!stream.base_url) throw new Error('stream has no base_url');
 
-    const ranges = (stream.segments ?? [])
-        .map((s) => s.media_range ?? s.initialization_range)
-        .filter((r): r is string => !!r && /^\d+-\d+$/.test(r));
+    const ranges = amazonSegmentRanges(stream.segments);
 
     if (ranges.length > 1) {
         const fd = fs.openSync(dest, 'w');
@@ -1049,12 +1362,22 @@ async function fetchAmazonStream(stream: AmazonStream, dest: string): Promise<nu
         return total;
     }
 
-    const res = await axios.get(stream.base_url, { responseType: 'arraybuffer', timeout: 180000 });
-    fs.writeFileSync(dest, Buffer.from(res.data));
-    return (res.data as ArrayBuffer).byteLength;
+    // Whole-file fallback: stream to disk. The previous arraybuffer path held
+    // the complete encrypted track in worker memory before writing it, which is
+    // exactly what the production file-backed pipeline is designed to avoid.
+    const res = await axios.get(stream.base_url, { responseType: 'stream', timeout: 180000 });
+    let total = 0;
+    res.data.on('data', (chunk: Buffer) => {
+        total += chunk.length;
+    });
+    await pipeline(res.data, fs.createWriteStream(dest));
+    return total;
 }
 
-// Resolve the Widevine content key: gateway first, then local pywidevine + user .wvd
+// Resolve the Widevine content key. The local path (pywidevine + user .wvd +
+// the mobile session's signed license call) is fully independent of the hosted
+// gateway, so prefer it whenever the device key exists; the gateway remains as
+// a fallback for deployments that never provisioned a WVD.
 export async function amazonWidevineKey(pssh: string, token: string, rid = '', asin = ''): Promise<string> {
     // Hosted workers receive the session export and device key as env vars; the
     // Python license helper expects real files under data/. Sessions can also be
@@ -1062,18 +1385,32 @@ export async function amazonWidevineKey(pssh: string, token: string, rid = '', a
     // Redis-backed copy before spending a license round-trip.
     materializeSessions();
     await hydrateSessionsFromRedis(true).catch(() => {});
-    try {
+    const localKey = async (): Promise<string> => {
+        const line = await runNativeTool(PY_BIN, [path.join(process.cwd(), 'tools', 'amz-license.py'), pssh, '--rid', rid, '--asin', asin], PY_ENV, 60000);
+        const m = line.trim().match(/^([0-9a-fA-F]{32}):([0-9a-fA-F]{32})$/);
+        if (!m) throw new Error(`license tool returned unexpected output: ${line.slice(0, 200)}`);
+        return m[2]; // the content key hex
+    };
+    const gatewayKey = async (): Promise<string> => {
+        if (!token) throw new Error('no gateway token');
         const res = await gwFetch<{ key?: string }>('/widevine/key', token, { method: 'POST', json: { pssh } });
         if (res?.key) return res.key;
         throw new Error('gateway returned no key');
-    } catch (e: any) {
-        if (!e?.message?.includes('__GATEWAY_NO_WVD__')) throw e;
+    };
+    const wvdExists = fs.existsSync(path.join(process.cwd(), 'data', 'amazon-device.wvd'));
+    const order = wvdExists ? [localKey, gatewayKey] : [gatewayKey, localKey];
+    let firstErr: any = null;
+    for (const step of order) {
+        try {
+            return await step();
+        } catch (e: any) {
+            firstErr ??= e;
+            // Entitlement denials are account truths — the other path uses the
+            // same account and would fail identically, so don't retry them.
+            if (/CUSTOMER_NOT_ELIGIBLE|REQUEST_BLOCKED|not eligible/i.test(e?.message ?? '')) throw e;
+        }
     }
-    // Local path — needs a .wvd the user dropped into data/
-    const line = await runNativeTool(PY_BIN, [path.join(process.cwd(), 'tools', 'amz-license.py'), pssh, '--rid', rid, '--asin', asin], PY_ENV, 60000);
-    const m = line.trim().match(/^([0-9a-fA-F]{32}):([0-9a-fA-F]{32})$/);
-    if (!m) throw new Error(`license tool returned unexpected output: ${line.slice(0, 200)}`);
-    return m[2]; // the content key hex
+    throw firstErr ?? new Error('Amazon Widevine key resolution failed');
 }
 
 export type AmazonQuality = 'Max' | 'Master' | 'High' | 'Normal' | 'Medium' | 'Low' | 'Free' | 'Atmos_EC-3' | 'Atmos_AC-4';
@@ -1087,35 +1424,78 @@ const isAmazonIneligible = (e: any) => /CUSTOMER_NOT_ELIGIBLE|REQUEST_BLOCKED|cu
 // license time, so the ladder walks down until the account is actually served.
 // The license must be proven here; the stream endpoint alone over-reports tiers
 // that Amazon later refuses to license.
+// Direct mobile-API resolution: signs getDashManifestsV2 with the exported
+// session in data/amazon-session.json — no dependence on the hosted gateway
+// or its JWT at all. Returns the best (lossless-preferred) representation.
+async function resolveAmazonDirect(asin: string): Promise<AmazonStream> {
+    materializeSessions();
+    await hydrateSessionsFromRedis(true).catch(() => {});
+    const out = await runNativeTool(PY_BIN, [path.join(process.cwd(), 'tools', 'amz-manifest.py'), asin], PY_ENV, 90000);
+    const line = out.trim().split('\n').pop() ?? '';
+    let picked: AmazonStream;
+    try {
+        picked = JSON.parse(line);
+    } catch {
+        throw new Error(`Amazon manifest tool returned unexpected output: ${line.slice(0, 160)}`);
+    }
+    if (!picked?.base_url) throw new Error('direct Amazon manifest has no usable stream URL');
+    if (!picked?.pssh) throw new Error('direct Amazon manifest has no PSSH — unexpected unencrypted content');
+    return picked;
+}
+
 export async function resolveAmazonStreams(asin: string, quality: AmazonQuality, tokens: { amazonToken?: string }) {
     let token = tokens.amazonToken || pickToken('amazon') || process.env.AMAZON_MUSIC_TOKEN;
-    if (!token) throw new Error('Amazon Music needs an account token — get one at amz.dezalty.com, then paste it in Settings → Service Tokens');
     const { amazonToken } = await import('./amazon');
-    token = (await amazonToken({ tokens })) || token;
-    const ladder = [...new Set<AmazonQuality>([quality === 'Master' ? 'Max' : quality, 'Normal', 'Free', 'Low'])];
-    let lastErr: any = null;
-    for (const q of ladder) {
-        try {
-            const raw = await gwFetch<AmazonStream[] | { streams?: AmazonStream[] }>(`/tracks/${encodeURIComponent(asin)}/streams/${encodeURIComponent(q)}`, token);
-            const streamList = Array.isArray(raw) ? raw : raw.streams ?? [];
-            const picked = Array.isArray(streamList) && streamList.length ? pickAmazonStream(streamList, q) : (raw as any).stream ?? (raw as any);
-            if (!picked?.base_url) throw new Error('no usable Amazon stream for this track');
-            const pssh = picked.pssh;
-            if (!pssh) throw new Error('stream has no PSSH — unexpected unencrypted content');
-            const rid = /[?&]r=([0-9a-f-]+)/i.exec(picked.base_url ?? '')?.[1] ?? '';
-            const key = await amazonWidevineKey(pssh, token, rid, asin);
-            return { picked, keyP: Promise.resolve(key), token };
-        } catch (e: any) {
-            if (isAmazonIneligible(e)) {
-                lastErr = e;
-                continue; // account can't license this tier — try the next one down
+    if (token) token = (await amazonToken({ tokens }).catch(() => token)) || token;
+
+    let gatewayErr: any = null;
+    if (token) {
+        const ladder = [...new Set<AmazonQuality>([quality === 'Master' ? 'Max' : quality, 'Normal', 'Free', 'Low'])];
+        let lastErr: any = null;
+        let ineligibleSeen = false;
+        for (const q of ladder) {
+            try {
+                const raw = await gwFetch<AmazonStream[] | { streams?: AmazonStream[] }>(`/tracks/${encodeURIComponent(asin)}/streams/${encodeURIComponent(q)}`, token);
+                const streamList = Array.isArray(raw) ? raw : raw.streams ?? [];
+                const picked = Array.isArray(streamList) && streamList.length ? pickAmazonStream(streamList, q) : (raw as any).stream ?? (raw as any);
+                if (!picked?.base_url) throw new Error('no usable Amazon stream for this track');
+                const pssh = picked.pssh;
+                if (!pssh) throw new Error('stream has no PSSH — unexpected unencrypted content');
+                const rid = /[?&]r=([0-9a-f-]+)/i.exec(picked.base_url ?? '')?.[1] ?? '';
+                const key = await amazonWidevineKey(pssh, token, rid, asin);
+                return { picked, keyP: Promise.resolve(key), token };
+            } catch (e: any) {
+                if (isAmazonIneligible(e)) {
+                    lastErr = e;
+                    ineligibleSeen = true;
+                    continue; // account can't license this tier — try the next one down
+                }
+                gatewayErr = e;
+                break; // infrastructure failure — don't hammer every tier, go direct
             }
-            throw e;
         }
+        if (!gatewayErr && ineligibleSeen) {
+            gatewayErr = new Error(
+                `Amazon did not license any stream tier for this track (Max/Normal/Free all denied) — the linked account may need Amazon Music Unlimited, or this track may not be available on its current plan. ${lastErr?.message?.slice(0, 120) ?? ''}`
+            );
+        }
+    } else {
+        gatewayErr = new Error('no Amazon gateway token configured');
     }
-    throw new Error(
-        `Amazon did not license any stream tier for this track (Max/Normal/Free all denied) — the linked account may need Amazon Music Unlimited, or this track may not be available on its current plan. ${lastErr?.message?.slice(0, 120) ?? ''}`
-    );
+
+    // Direct mobile path — the entitlement-filtered manifest already reflects
+    // what this account may play, so there is no quality ladder to walk here.
+    try {
+        const picked = await resolveAmazonDirect(asin);
+        const rid = /[?&]r=([0-9a-f-]+)/i.exec(picked.base_url ?? '')?.[1] ?? '';
+        const key = await amazonWidevineKey(picked.pssh!, token ?? '', rid, asin);
+        return { picked, keyP: Promise.resolve(key), token: token ?? '' };
+    } catch (directErr: any) {
+        if (isAmazonIneligible(directErr)) throw directErr;
+        throw new Error(
+            `Amazon resolution failed — gateway: ${(gatewayErr?.message ?? 'unavailable').slice(0, 110)}; direct: ${(directErr?.message ?? 'unknown').slice(0, 160)}`
+        );
+    }
 }
 
 export async function downloadAmazonNative(asin: string, quality: AmazonQuality, tokens: { amazonToken?: string }): Promise<NativeResult> {
@@ -1126,16 +1506,15 @@ export async function downloadAmazonNative(asin: string, quality: AmazonQuality,
     const encPath = path.join(workDir, 'enc.mp4');
     try {
         const [, key] = await Promise.all([fetchAmazonStream(picked, encPath), keyP]);
-        // decrypt + remux — try lossless stream copy, fall back to flac re-encode
+        // decrypt + remux with stream copy only. Re-encoding AAC/EC3 into FLAC
+        // would fabricate a lossless container around lossy audio — the exact
+        // misrepresentation this pipeline must never ship. If the native codec
+        // cannot be copied into its honest container, fail rather than disguise it.
         const isFlac = (picked.codecs ?? '').toLowerCase().includes('flac');
         const outExt = isFlac ? 'flac' : 'm4a';
         const dest = tmpOutPath('amazon-native', outExt);
         const ff = ffmpegBin();
-        try {
-            await runNativeTool(ff, ['-y', '-decryption_key', key, '-i', encPath, '-vn', '-c:a', 'copy', dest], {}, 120000);
-        } catch {
-            await runNativeTool(ff, ['-y', '-decryption_key', key, '-i', encPath, '-vn', '-c:a', 'flac', dest], {}, 180000);
-        }
+        await runNativeTool(ff, ['-y', '-decryption_key', key, '-i', encPath, '-vn', '-c:a', 'copy', dest], {}, 120000);
         if (!fs.existsSync(dest) || fs.statSync(dest).size < 10000) throw new Error('ffmpeg produced no output');
         return { file: dest, size: fs.statSync(dest).size, format: outExt };
     } finally {

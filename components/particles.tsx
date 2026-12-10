@@ -32,7 +32,7 @@ const ParticlesComponent = ({ className }: { className: string }) => {
                     value: baseColor
                 }
             },
-            fpsLimit: 60,
+            fpsLimit: 120,
             interactivity: {
                 events: {
                     onClick: {

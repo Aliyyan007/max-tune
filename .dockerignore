@@ -1,5 +1,7 @@
 node_modules
 .next
+.tmp
+.venv-worker
 data
 bin
 .env
@@ -9,3 +11,14 @@ bin
 .github
 docker-compose.yml
 Dockerfile
+credentials.json
+*.wvd
+*-session.json
+spotify-*.json
+.tsbuildinfo
+tsconfig.tsbuildinfo
+.tmp-applejob
+worker.mjs
+Reference Code/
+MaxTune White Wordmark Logo.png
+max-tune-main.zip

@@ -13,34 +13,27 @@ export type RecentDownload = {
     size?: number;
     isPreview?: boolean;
     downloadedAt: number;
+    artifactKey?: string;
 };
 
-const STORAGE_KEY = 'recent-downloads-v1';
 const EVENT_NAME = 'recent-downloads-changed';
-const MAX_ITEMS = 20;
 
-export function listRecentDownloads(): RecentDownload[] {
-    if (typeof window === 'undefined') return [];
+// The recent-downloads list is global now — stored server-side and shared by
+// every visitor. Recording happens server-side at the artifact handoff; the
+// client only reads. This event is still dispatched locally so the section
+// refreshes instantly after your own download instead of waiting for a poll.
+export async function fetchRecentDownloads(): Promise<RecentDownload[]> {
     try {
-        const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) ?? '[]');
-        return Array.isArray(parsed) ? parsed.filter((x) => x && typeof x === 'object').slice(0, MAX_ITEMS) : [];
+        const res = await fetch('/api/recent-downloads', { cache: 'no-store' });
+        const json = await res.json();
+        return Array.isArray(json?.data) ? json.data : [];
     } catch {
         return [];
     }
 }
 
-export function addRecentDownload(item: RecentDownload): void {
+export function notifyRecentDownloadsChanged(): void {
     if (typeof window === 'undefined') return;
-    const next = [item, ...listRecentDownloads().filter((x) => x.key !== item.key)].slice(0, MAX_ITEMS);
-    try {
-        localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-        window.dispatchEvent(new CustomEvent(EVENT_NAME));
-    } catch {}
-}
-
-export function clearRecentDownloads(): void {
-    if (typeof window === 'undefined') return;
-    localStorage.removeItem(STORAGE_KEY);
     window.dispatchEvent(new CustomEvent(EVENT_NAME));
 }
 

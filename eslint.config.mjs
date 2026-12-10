@@ -11,7 +11,7 @@ const compat = new FlatCompat({
 
 const eslintConfig = [
     {
-        ignores: ['Reference Code/**', 'tools/**', 'node_modules/**', '.next/**', '.tmp/**', 'next-env.d.ts', 'data/**', 'worker.mjs']
+        ignores: ['Reference Code/**', 'tools/**', 'node_modules/**', '.next/**', '.tmp/**', 'next-env.d.ts', 'data/**', 'worker.mjs', 'worker-standalone/worker.mjs', 'apple-decryptor/**']
     },
     ...compat.extends('next/core-web-vitals', 'next/typescript'),
     {

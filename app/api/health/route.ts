@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { queueEnabled, queueDepths } from '@/lib/queue';
+import { queueEnabled, queueDepths, upstashPoolStatus } from '@/lib/queue';
 import { cacheEnabled } from '@/lib/download-cache';
 
 export const runtime = 'nodejs';
@@ -16,6 +16,7 @@ export async function GET() {
                 uptimeSec: Math.round(process.uptime()),
                 mode: queueEnabled() ? 'queue' : 'local',
                 queue: depths,
+                redisPool: upstashPoolStatus(),
                 artifactStore: cacheEnabled() ? 'r2' : queueEnabled() ? 'inline-dev' : 'local-stream'
             }
         },

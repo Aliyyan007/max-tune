@@ -12,7 +12,7 @@ const codec = z.enum(['SOURCE', 'FLAC', 'WAV', 'ALAC', 'MP3', 'AAC', 'OGG', 'OPU
 const shortString = (max = 500) => z.string().trim().min(1).max(max);
 const optionalString = (max = 500) => z.string().trim().max(max).optional();
 const tokens = z
-    .record(z.string().trim().max(8192))
+    .record(z.string(), z.string().trim().max(8192))
     .refine((obj) => Object.keys(obj).length <= 32 && Object.values(obj).reduce((n, v) => n + v.length, 0) <= 48 * 1024, 'too many or oversized service tokens')
     .optional();
 const positiveInt = z.number().int().positive().max(100000).optional();
@@ -41,7 +41,9 @@ export const downloadSpecSchema = z.object({
     bitrate: z.number().int().positive().max(2000).optional(),
     tokens,
     country: z.string().trim().regex(/^[a-zA-Z]{2}$/).optional(),
-    duration: z.number().positive().max(24 * 3600).optional()
+    duration: z.number().positive().max(24 * 3600).optional(),
+    albumArtSize: z.number().int().min(100).max(3600).optional(),
+    albumArtQuality: z.number().min(0.1).max(1).optional()
 });
 
 export const albumZipSpecSchema = z.object({
@@ -54,7 +56,9 @@ export const albumZipSpecSchema = z.object({
     tokens,
     country: z.string().trim().regex(/^[a-zA-Z]{2}$/).optional(),
     zipName: z.string().trim().min(1).max(240),
-    trackNamePattern: z.string().trim().max(240).optional()
+    trackNamePattern: z.string().trim().max(240).optional(),
+    albumArtSize: z.number().int().min(100).max(3600).optional(),
+    albumArtQuality: z.number().min(0.1).max(1).optional()
 });
 
 // Provider metadata often uses JSON null for genuinely absent fields (Spotify

@@ -29,7 +29,7 @@ export interface DownloadInfo {
 // kind classifies honest platform failures for retries, metrics, and user
 // messaging. Lives here (not server-download) so adapters can throw it without
 // a circular import.
-export type DownloadErrorKind = 'region' | 'entitlement' | 'auth' | 'unavailable' | 'network' | 'tool';
+export type DownloadErrorKind = 'region' | 'entitlement' | 'auth' | 'unavailable' | 'network' | 'tool' | 'capacity';
 
 export class DownloadError extends Error {
     kind: DownloadErrorKind;

@@ -2,14 +2,18 @@ import axios, { AxiosError } from 'axios';
 import { artistReleaseCategories } from '@/components/artist-dialog';
 import { formatCustomTitle } from './utils';
 import { createJob } from './status-bar/jobs';
-import { Disc3Icon, DiscAlbumIcon } from 'lucide-react';
+import { ArrowDownToLine, Boxes, CheckCircle2, Clock3, CloudUpload, Disc3Icon, DiscAlbumIcon, Download, LockOpen, LucideIcon, Radar, XCircle } from 'lucide-react';
 import { FetchedQobuzAlbum, formatArtists, formatTitle, QobuzAlbum, QobuzArtistResults, QobuzTrack } from './qobuz-dl';
 import { getServiceTokens, serviceHeaders } from './service-tokens';
 import { outputFor, SettingsProps } from './settings-provider';
 import { StatusBarProps } from '@/components/status-bar/status-bar';
+import Cube3D from '@/components/status-bar/cube3d';
+import React from 'react';
 import { ToastAction } from '@/components/ui/toast';
 import { saveUrl } from './browser-save';
-import { addRecentDownload } from './recent-downloads';
+import { notifyRecentDownloadsChanged } from './recent-downloads';
+import { addPendingDownload, removePendingDownload, claimDelivery, type PendingDownload } from './pending-downloads';
+import { confirmLimitedDownload, isLimitedDownloadWarningSuppressed, openAccountDonation } from './ui-events';
 
 const sourceOf = (obj: any): string => obj?.source ?? 'qobuz';
 
@@ -23,6 +27,35 @@ const errDesc = (e: any): string => {
     return e instanceof Error ? e.message : 'An unknown error occurred';
 };
 
+const regionishError = (message: string) => /region limitations|region-locked|not available in this region|region restrictions?/i.test(message);
+
+function downloadFailureToast(e: any, source: string) {
+    const message = errDesc(e);
+    if (regionishError(message)) {
+        return {
+            title: 'Region unavailable',
+            description: 'No active account in the pool currently has access to this track in its required region.',
+            action: (
+                <ToastAction
+                    altText='Donate a pro account'
+                    onClick={() => openAccountDonation({ platform: source, context: `region-limited ${source} download` })}
+                >
+                    Donate account
+                </ToastAction>
+            )
+        };
+    }
+    return {
+        title: 'Error',
+        description: message,
+        action: (
+            <ToastAction altText='Copy Stack' onClick={() => navigator.clipboard.writeText((e as Error).stack!)}>
+                Copy Stack
+            </ToastAction>
+        )
+    };
+}
+
 const fmtMB = (n: number) => (n >= 1048576 ? `${(n / 1048576).toFixed(1)} MB` : `${Math.round(n / 1024)} KB`);
 const fmtETA = (seconds: number) => {
     if (!Number.isFinite(seconds) || seconds < 1) return '';
@@ -31,26 +64,74 @@ const fmtETA = (seconds: number) => {
 };
 const activeTrackDownloads = new Set<string>();
 
-type Stage = 'queued' | 'resolving' | 'downloading' | 'processing' | 'uploading' | 'sending' | 'done' | 'error';
-const STAGE_TEXT: Record<Stage, string> = {
-    queued: 'Queued…',
-    resolving: 'Resolving source…',
-    downloading: 'Fetching audio…',
-    processing: 'Tagging & embedding artwork…',
-    uploading: 'Uploading artifact…',
-    sending: 'Handing to browser…',
-    done: 'Done — check your downloads',
-    error: 'Failed'
-};
+/** Confirm before knowingly producing degraded audio from a pool whose evidence
+ * is free/limited. Unknown tiers do not trigger this — providers often hide plan
+ * details, and crying wolf on every first download would be worse UX. */
+async function confirmLimitedPlatformIfNeeded(source: string, title: string): Promise<boolean> {
+    const platform = source.split('-')[0];
+    if (isLimitedDownloadWarningSuppressed(platform)) return true;
+    try {
+        const res = await axios.get('/api/account-status', { timeout: 5000 });
+        const status = res.data?.data?.platforms?.[platform];
+        const limited = !!status && (status.freeOnlyEvidence || status.state === 'limited');
+        if (!limited) return true;
+        return await confirmLimitedDownload({
+            platform,
+            platformLabel: status.label ?? platform,
+            title,
+            deezer: platform === 'deezer'
+        });
+    } catch {
+        return true;
+    }
+}
 
 // Poll /api/job-status while the server produces the file so the status bar
 // tracks real stages — resolving, fetching, tagging, pushing — with byte counts.
 // Resolves true when done, false on error/cancel.
+// DRM-protected platforms spend their resolve/download phases licensing and
+// decrypting — the vocabulary (and iconography) should say so honestly.
+const DRM_SOURCES = new Set(['apple', 'apple-native', 'amazon', 'amazon-native', 'spotify', 'spotify-native']);
+function stageVisual(source: string | undefined, stage: string): { icon: LucideIcon; verb: string; iconClass: string } {
+    const drm = DRM_SOURCES.has(source ?? '');
+    const amazon = source === 'amazon' || source === 'amazon-native';
+    const tidal = source === 'tidal';
+    const spin = 'animate-[spin_2.6s_linear_infinite]';
+    const pulse = 'animate-pulse';
+    switch (stage) {
+        case 'queued': return { icon: Clock3, verb: 'Queued', iconClass: pulse };
+        case 'resolving':
+            if (drm) return { icon: Boxes, verb: 'Preparing DRM-protected stream', iconClass: spin };
+            if (tidal) return { icon: Radar, verb: 'Checking stream protection', iconClass: pulse };
+            return { icon: Radar, verb: 'Locating audio source', iconClass: pulse };
+        case 'downloading':
+            if (drm) {
+                return {
+                    icon: LockOpen,
+                    verb: amazon ? 'Fetching DRM-protected audio' : 'Decrypting DRM-protected audio',
+                    iconClass: pulse
+                };
+            }
+            return { icon: Download, verb: 'Fetching audio', iconClass: pulse };
+        case 'processing':
+            if (amazon) return { icon: LockOpen, verb: 'Decrypting, tagging & embedding artwork', iconClass: spin };
+            return { icon: Disc3Icon, verb: 'Tagging & embedding artwork', iconClass: spin };
+        case 'uploading': return { icon: CloudUpload, verb: 'Publishing artifact', iconClass: pulse };
+        case 'sending': return { icon: ArrowDownToLine, verb: 'Handing to browser', iconClass: pulse };
+        case 'done': return { icon: CheckCircle2, verb: 'Done — check your downloads', iconClass: '' };
+        case 'error': return { icon: XCircle, verb: 'Failed', iconClass: '' };
+        default: return { icon: Disc3Icon, verb: stage, iconClass: pulse };
+    }
+}
+// Per-stage ceilings for the interpolation creep — the bar may drift forward
+// while a stage is quiet but never crosses into the next stage's territory.
+const STAGE_CAP: Record<string, number> = { queued: 6, resolving: 13, downloading: 66, processing: 72, uploading: 96, sending: 99 };
+
 function watchJob(
     jobId: string,
     setStatusBar: React.Dispatch<React.SetStateAction<StatusBarProps>>,
     signal: AbortSignal,
-    opts?: { onLiveReady?: () => void }
+    opts?: { onLiveReady?: () => void; source?: string }
 ): Promise<any | false> {
     return new Promise((resolve) => {
         let lastStage = '';
@@ -60,8 +141,38 @@ function watchJob(
         let smoothSpeed = 0;
         let liveNotified = false;
         const startedAt = Date.now();
+        // Interpolated display progress: the polled target jumps in discrete
+        // steps; the bar eases toward it every 280ms and creeps within the
+        // stage cap when upstream is quiet, so it never looks frozen and never
+        // runs backwards.
+        let displayPct = 4;
+        let targetPct = 4;
+        let capPct = STAGE_CAP.queued;
+        let finished = false;
+        // Once the complete artifact is handed to the browser the bar is at
+        // 100% — artifact publication keeps running invisibly in the background.
+        let handedOff = false;
+        const cubeEl = React.createElement(Cube3D, { size: 28 });
+        const ticker = setInterval(() => {
+            if (finished || signal.aborted) {
+                clearInterval(ticker);
+                return;
+            }
+            let next = displayPct;
+            if (displayPct < targetPct) next = Math.min(targetPct, displayPct + Math.max((targetPct - displayPct) * 0.25, 0.6));
+            else if (displayPct < capPct) next = Math.min(capPct, displayPct + 0.15);
+            if (next - displayPct >= 0.02) {
+                displayPct = next;
+                setStatusBar((prev) => (prev.open && prev.processing && next > (prev.progress ?? 0) ? { ...prev, progress: next } : prev));
+            }
+        }, 280);
+        const finish = (v: any) => {
+            finished = true;
+            clearInterval(ticker);
+            resolve(v);
+        };
         const poll = async () => {
-            if (signal.aborted) return resolve(false);
+            if (signal.aborted) return finish(false);
             try {
                 const res = await axios.get('/api/job-status', { params: { id: jobId }, signal });
                 const p = res.data?.data;
@@ -70,20 +181,40 @@ function watchJob(
                         setTimeout(poll, 500);
                         return;
                     }
-                    return resolve(false); // aged out — Chrome already has it
+                    return finish(false); // aged out — Chrome already has it
                 }
                 if (!liveNotified && (p.liveReady === '1' || p.liveReady === 1 || p.liveReady === true)) {
                     liveNotified = true;
+                    handedOff = true;
+                    displayPct = 100;
+                    targetPct = 100;
+                    capPct = 100;
+                    setStatusBar((prev) => ({ ...prev, progress: 100, description: 'Done — your download has started', shortDesc: 'Done', icon: CheckCircle2, iconClass: '', iconNode: undefined }));
                     opts?.onLiveReady?.();
                 }
-                if (p.stage !== lastStage || ['downloading', 'uploading', 'sending', 'queued'].includes(p.stage)) {
+                if (!handedOff && (p.stage !== lastStage || ['resolving', 'downloading', 'processing', 'uploading', 'sending', 'queued'].includes(p.stage))) {
                     lastStage = p.stage;
-                    let desc = STAGE_TEXT[p.stage as Stage] ?? p.stage;
-                    if (p.stage === 'queued' && p.queuePosition) desc = `Queued — position ${p.queuePosition}`;
-                    else if (p.stage === 'downloading' && p.received) desc = `Fetching audio — ${fmtMB(p.received)}${p.total ? ` of ${fmtMB(p.total)}` : ''}`;
-                    else if (p.stage === 'uploading' && p.sent) desc = `Uploading artifact — ${fmtMB(p.sent)}${p.total ? ` of ${fmtMB(p.total)}` : ''}`;
-                    else if (p.stage === 'sending' && p.sent) desc = `Handing to browser — ${fmtMB(p.sent)}${p.total ? ` of ${fmtMB(p.total)}` : ''}`;
-                    if (['downloading', 'uploading', 'sending'].includes(p.stage)) {
+                    const vis = stageVisual(opts?.source, p.stage);
+                    const internalPublish = p.stage === 'uploading' || p.stage === 'sending';
+                    let desc = `${vis.verb}…`;
+                    let shortDesc = vis.verb;
+                    const countText = (n: number, total?: number) =>
+                        p.unit === 'tracks' ? `track ${Math.min(n + 1, total ?? n + 1)}${total ? ` of ${total}` : ''}` : `${fmtMB(n)}${total ? ` of ${fmtMB(total)}` : ''}`;
+                    if (p.stage === 'queued') {
+                        desc = p.highPressure
+                            ? `High demand — queued${p.queuePosition ? ` #${p.queuePosition}` : ''}; your download will start automatically`
+                            : `Queued — ${p.queuePosition ? `position ${p.queuePosition}, ` : ''}waiting for an open download slot`;
+                    } else if (p.stage === 'downloading' && (p.received || p.unit === 'tracks')) {
+                        desc = `${p.unit === 'tracks' ? 'Preparing album' : vis.verb} — ${countText(Number(p.received ?? 0), p.total ? Number(p.total) : undefined)}`;
+                        shortDesc = p.unit === 'tracks' ? 'Preparing album' : `${vis.verb} · ${fmtMB(Number(p.received ?? 0))}`;
+                    } else if (internalPublish) {
+                        // R2 publication/verification is internal plumbing — the
+                        // bar tracks the music only and the browser handoff is
+                        // what completes it. Keep a calm single line meanwhile.
+                        desc = 'Finalizing your download';
+                        shortDesc = 'Finalizing';
+                    }
+                    if (!internalPublish && ['downloading'].includes(p.stage) && p.unit !== 'tracks') {
                         const byteCount = Number(p.stage === 'downloading' ? p.received ?? 0 : p.sent ?? 0);
                         const total = Number(p.total ?? 0);
                         const now = Date.now();
@@ -110,27 +241,222 @@ function watchJob(
                     }
                     let pct = 4;
                     if (p.stage === 'resolving') pct = 10;
-                    else if (p.stage === 'downloading') pct = p.total ? 12 + Math.round((50 * p.received) / p.total) : Math.min(60, 12 + Math.round(p.received / 524288));
-                    else if (p.stage === 'processing') pct = 68;
-                    else if (p.stage === 'uploading') pct = p.total ? 72 + Math.round((23 * p.sent) / Math.max(p.total, p.sent)) : 78;
-                    else if (p.stage === 'sending') pct = p.total ? 95 + Math.round((4 * p.sent) / Math.max(p.total, p.sent)) : 97;
+                    else if (p.stage === 'downloading') {
+                        pct = p.unit === 'tracks'
+                            ? p.total ? 12 + Math.round((72 * Number(p.received ?? 0)) / Math.max(Number(p.total), 1)) : 40
+                            : p.total ? 14 + Math.round((72 * p.received) / p.total) : Math.min(80, 14 + Math.round(p.received / 1048576));
+                    }
+                    else if (p.stage === 'processing') pct = 90;
+                    else if (internalPublish) pct = 96;
                     else if (p.stage === 'done') pct = 100;
-                    setStatusBar((prev) => ({ ...prev, progress: Math.min(pct, 100), description: desc }));
+                    targetPct = Math.min(pct, 100);
+                    capPct = internalPublish ? 99 : p.stage === 'processing' ? 95 : p.stage === 'downloading' ? 88 : (STAGE_CAP[p.stage] ?? 99);
+                    if (targetPct > displayPct) {
+                        // jump straight to real progress when the target leaps ahead;
+                        // the ticker eases the remainder so motion stays smooth
+                        displayPct = Math.max(displayPct, targetPct - 6);
+                    }
+                    const useCube = p.stage === 'resolving' && DRM_SOURCES.has(opts?.source ?? '');
+                    setStatusBar((prev) => ({
+                        ...prev,
+                        progress: Math.max(prev.progress ?? 0, Math.min(displayPct, 100)),
+                        description: desc,
+                        shortDesc,
+                        icon: useCube ? null : vis.icon,
+                        iconClass: vis.iconClass,
+                        iconNode: useCube ? cubeEl : undefined
+                    }));
                 }
-                if (p.stage === 'done') return resolve(p);
+                if (p.stage === 'done') {
+                    displayPct = 100;
+                    setStatusBar((prev) => ({ ...prev, progress: 100, description: 'Done — check your downloads', shortDesc: 'Done', icon: CheckCircle2, iconClass: '', iconNode: undefined }));
+                    return finish(p);
+                }
                 if (p.stage === 'error') {
-                    setStatusBar((prev) => ({ ...prev, description: p.error ?? 'Download failed' }));
-                    return resolve(p);
+                    setStatusBar((prev) => ({ ...prev, description: p.error ?? 'Download failed', shortDesc: 'Failed', icon: XCircle, iconClass: '', iconNode: undefined }));
+                    return finish(p);
                 }
                 setTimeout(poll, p.stage === 'queued' ? 700 : 350);
                 return;
             } catch (e) {
-                if (e instanceof AxiosError && e.response?.status === 404 && Date.now() - startedAt > 6000) return resolve(false);
+                if (e instanceof AxiosError && e.response?.status === 404 && Date.now() - startedAt > 6000) return finish(false);
             }
             setTimeout(poll, 700);
         };
         poll();
     });
+}
+
+// ---- shared post-registration lifecycle -----------------------------------
+// Fresh downloads and cross-refresh resumes run the identical path: monitor
+// the server-side job, race the live worker handoff when available, then hand
+// the finished artifact to the browser download manager. Pending-registry
+// entries are cleared at the exact moment the browser takes ownership of the
+// bytes (or when the job dies), so a reloaded page neither loses the download
+// nor hands Chrome a file it already has.
+type DeliverJobArgs = {
+    job: string;
+    kind: 'track' | 'zip';
+    source: string;
+    filename: string;
+    mode: string | undefined;
+    live: boolean;
+    signal: AbortSignal;
+    setStatusBar: React.Dispatch<React.SetStateAction<StatusBarProps>>;
+    toast: (toast: any) => void;
+};
+
+async function produceAndDeliver(args: DeliverJobArgs): Promise<void> {
+    const { job, kind, source, filename, mode, live, signal, setStatusBar, toast } = args;
+    const track = kind === 'track';
+    const finishProduced = (outcome?: any) => {
+        // The global feed is recorded server-side at the artifact handoff;
+        // just trigger a client refetch once the registry write has landed.
+        if (track) setTimeout(() => notifyRecentDownloadsChanged(), 1800);
+        if (track && outcome?.isPreview) {
+            const provider = source.charAt(0).toUpperCase() + source.slice(1);
+            toast({
+                title: 'Preview downloaded',
+                description: `${provider} only authorizes a ${outcome.previewDuration ? `${Math.round(outcome.previewDuration)}s ` : ''}preview for this account. This is ${provider}'s own preview asset, not audio substituted from another platform; the filename is marked “(Preview)”.`
+            });
+        }
+        if (!track && (outcome?.containsPreviews || outcome?.previewCount)) {
+            toast({
+                title: 'Preview tracks included',
+                description: `${source} only authorized preview audio for ${outcome.previewCount ?? 'some'} track(s). Preview entries are marked “(Preview)” inside the archive.`
+            });
+        }
+        setStatusBar((prev) => ({ ...prev, progress: 100, description: 'Done — check your downloads' }));
+    };
+    const saveProduced = async (outcome?: any) => {
+        const url = track ? `/api/download-file?job=${job}` : `/api/album-zip?job=${job}`;
+        const name = track ? filename : `${filename}.zip`;
+        if (!claimDelivery(job)) {
+            // Another tab already owns this artifact's handoff.
+            finishProduced(outcome);
+            return;
+        }
+        const result = await saveUrl(url, name, {
+            signal,
+            navIfNoPicker: !track,
+            forceNav: mode === 'queue',
+            onProgress: (received, total) =>
+                setStatusBar((prev) => ({
+                    ...prev,
+                    description: total ? `Saving to disk — ${fmtMB(received)} of ${fmtMB(total)}` : `Saving to disk — ${fmtMB(received)}`,
+                    progress: total ? Math.max(prev.progress ?? 0, Math.min(99, Math.round((99 * received) / total))) : prev.progress
+                }))
+        });
+        if (result.method === 'aborted') {
+            axios.post('/api/job-status', { id: job }).catch(() => {});
+            removePendingDownload(job);
+            return;
+        }
+        removePendingDownload(job);
+        finishProduced(outcome);
+    };
+    const liveNavUrl = `/api/download-file?job=${encodeURIComponent(job)}&live=1`;
+    let liveStarted = false;
+    let liveStartAttempted = false;
+    const liveDecisions: Promise<void>[] = [];
+    const startLiveDownload = () => {
+        if (!live || liveStartAttempted || signal.aborted) return;
+        liveStartAttempted = true;
+        liveDecisions.push((async () => {
+            try {
+                // The same-origin endpoint already falls back to the published
+                // artifact when the worker session has expired, so a probe would
+                // only delay or suppress the handoff.
+                if (!claimDelivery(job)) {
+                    liveStarted = true;
+                    return;
+                }
+                await saveUrl(liveNavUrl, filename, { signal, forceNav: true });
+                liveStarted = true;
+                removePendingDownload(job);
+                toast({
+                    title: 'Fast download started',
+                    description: 'The finished track is downloading now while its cloud copy is uploaded in parallel.'
+                });
+                // The finished file is already streaming into the browser's download
+                // manager — from the user's perspective the job is done. Complete the
+                // bar at the handoff moment exactly; the rest is invisible plumbing.
+                setStatusBar((prev) => ({ ...prev, progress: 100, description: 'Done — check your downloads' }));
+            } catch {}
+        })());
+    };
+    if (mode === 'queue') {
+        try {
+            const outcome = await watchJob(job, setStatusBar, signal, { onLiveReady: startLiveDownload, source });
+            await Promise.allSettled(liveDecisions);
+            if (signal.aborted) return;
+            if (!outcome) throw new Error('download monitoring ended before completion');
+            if (outcome.stage === 'error') throw new Error(outcome.error ?? 'Download failed');
+            if (liveStarted) finishProduced(outcome);
+            else await saveProduced(outcome);
+        } catch (e) {
+            axios.post('/api/job-status', { id: job }).catch(() => {});
+            removePendingDownload(job);
+            throw e;
+        }
+    } else {
+        const watch = watchJob(job, setStatusBar, signal, { source });
+        try {
+            await saveProduced();
+        } catch (e) {
+            // tell the server to stop producing, then rethrow for the toast
+            axios.post('/api/job-status', { id: job }).catch(() => {});
+            removePendingDownload(job);
+            throw e;
+        } finally {
+            void watch;
+        }
+    }
+}
+
+// Reattach the browser to a server-side job that outlived a tab refresh. The
+// queue/worker never noticed the reload — this simply reconnects the progress
+// UI and performs the artifact handoff when production finishes (or immediately
+// when it already finished while the tab was closed).
+export async function resumePendingDownload(
+    pending: PendingDownload,
+    setStatusBar: React.Dispatch<React.SetStateAction<StatusBarProps>>,
+    toast: (toast: any) => void
+): Promise<void> {
+    const controller = new AbortController();
+    const signal = controller.signal;
+    setStatusBar((prev) => ({
+        ...prev,
+        progress: 5,
+        title: `Downloading ${pending.title}`,
+        description: 'Reconnecting to your download…',
+        onCancel: () => {
+            controller.abort();
+            axios.post('/api/job-status', { id: pending.jobId }).catch(() => {});
+            removePendingDownload(pending.jobId);
+        }
+    }));
+    try {
+        await produceAndDeliver({
+            job: pending.jobId,
+            kind: pending.kind,
+            source: pending.source,
+            filename: pending.filename,
+            mode: 'queue',
+            live: pending.kind === 'track',
+            signal,
+            setStatusBar,
+            toast
+        });
+    } catch (e) {
+        const message = errDesc(e);
+        toast({
+            title: /monitoring ended/i.test(message) ? 'Download expired' : 'Error',
+            description: /monitoring ended/i.test(message)
+                ? `${pending.title} could not be recovered — the server-side job expired. Please start the download again.`
+                : message
+        });
+    }
 }
 
 // For non-qobuz platforms the album object bundled with a search result is sparse —
@@ -190,6 +516,10 @@ export const createDownloadJob = async (
             return;
         }
         activeTrackDownloads.add(dedupeKey);
+        if (!(await confirmLimitedPlatformIfNeeded(initialSource, formatTitle(result)))) {
+            activeTrackDownloads.delete(dedupeKey);
+            return;
+        }
         await createJob(setStatusBar, formattedTitle, Disc3Icon, async () => {
             const completion = new Promise<void>(async (resolve) => {
                 const controller = new AbortController();
@@ -202,7 +532,10 @@ export const createDownloadJob = async (
                     description: 'Preparing download…',
                     onCancel: () => {
                         controller.abort();
-                        if (jobId) axios.post('/api/job-status', { id: jobId }).catch(() => {});
+                        if (jobId) {
+                            axios.post('/api/job-status', { id: jobId }).catch(() => {});
+                            removePendingDownload(jobId);
+                        }
                         resolve();
                     }
                 }));
@@ -244,7 +577,9 @@ export const createDownloadJob = async (
                         // precedence server-side; the token pool covers the unconfigured case
                         tokens: getServiceTokens() as Record<string, string>,
                         country,
-                        duration: track.duration
+                        duration: track.duration,
+                        albumArtSize: settings.albumArtSize,
+                        albumArtQuality: settings.albumArtQuality
                     };
                     // POST registers the job server-side (tokens never hit the URL),
                     // then a[download] lets Chrome own the transfer — live progress
@@ -253,6 +588,14 @@ export const createDownloadJob = async (
                     const job = res.data?.data?.job;
                     if (!job) throw new Error('download job not created');
                     jobId = job;
+                    // Record the server-side job so a tab refresh can reattach —
+                    // cleared the moment the browser download manager owns the file.
+                    addPendingDownload({ jobId: job, kind: 'track', source, filename: formattedTitle, title: formatTitle(track) });
+                    // Notification permission must be requested inside a real
+                    // user gesture — this download click is exactly that.
+                    try {
+                        void (window as any).__maxtuneAskPush?.();
+                    } catch {}
                     // Queue mode: wait for the worker-published artifact first —
                     // the web GET is deliberately non-blocking and redirects to
                     // object storage. Local mode keeps the old concurrent behavior
@@ -260,114 +603,37 @@ export const createDownloadJob = async (
                     const mode = res.data?.data?.mode;
                     const toastState = res.data?.data;
                     toast({
-                        title: toastState?.deduped ? 'Already queued' : toastState?.cached ? 'Ready from cache' : mode === 'queue' ? 'Queued for download' : 'Download started',
+                        title: toastState?.deduped
+                            ? 'Already queued'
+                            : toastState?.cached
+                              ? 'Ready from cache'
+                              : toastState?.highPressure
+                                ? 'High demand — queued'
+                                : mode === 'queue'
+                                  ? 'Queued for download'
+                                  : 'Download started',
                         description: toastState?.deduped
                             ? `${formatTitle(track)} is already in the download queue — the existing job will be used.`
-                            : `${formatTitle(track)} — ${formatArtists(track)}`
+                            : toastState?.highPressure
+                              ? `We are under high pressure right now. Your song is queued${toastState?.queuePosition ? ` at position ${toastState.queuePosition}` : ''} and will download automatically as soon as one of the ${toastState?.maxConcurrentDownloads ?? 3} active slots opens — please wait for your turn.`
+                              : `${formatTitle(track)} — ${formatArtists(track)}`
                     });
-                    const finishProduced = (outcome?: any) => {
-                        addRecentDownload({
-                            key: `${source}:${track.id}`,
-                            source,
-                            trackId: String(track.id),
-                            title: formatTitle(track),
-                            artist: formatArtists(track),
-                            album: spec.album,
-                            artUrl: spec.artUrl,
-                            ext: outcome?.resultExt,
-                            duration: track.duration,
-                            size: outcome?.total,
-                            isPreview: !!outcome?.isPreview,
-                            downloadedAt: Date.now()
-                        });
-                        if (outcome?.isPreview) {
-                            const provider = source.charAt(0).toUpperCase() + source.slice(1);
-                            toast({
-                                title: 'Preview downloaded',
-                                description: `${provider} only authorizes a ${outcome.previewDuration ? `${Math.round(outcome.previewDuration)}s ` : ''}preview for this account. This is ${provider}'s own preview asset, not audio substituted from another platform; the filename is marked “(Preview)”.`
-                            });
-                        }
-                        setStatusBar((prev) => ({ ...prev, progress: 100, description: 'Done — check your downloads' }));
-                        resolve();
-                    };
-                    const saveProduced = async (outcome?: any) => {
-                        const result = await saveUrl(`/api/download-file?job=${job}`, formattedTitle, {
-                            signal,
-                            forceNav: mode === 'queue',
-                            onProgress: (received, total) =>
-                                setStatusBar((prev) => ({
-                                    ...prev,
-                                    description: total ? `Saving to disk — ${fmtMB(received)} of ${fmtMB(total)}` : `Saving to disk — ${fmtMB(received)}`,
-                                    progress: total ? Math.max(prev.progress ?? 0, Math.min(99, Math.round((99 * received) / total))) : prev.progress
-                                }))
-                        });
-                        if (result.method === 'aborted') {
-                            axios.post('/api/job-status', { id: job }).catch(() => {});
-                            return resolve();
-                        }
-                        finishProduced(outcome);
-                    };
-                    const liveUrl = res.data?.data?.liveUrl;
-                    const liveNavUrl = `/api/download-file?job=${encodeURIComponent(job)}&live=1`;
-                    let liveStarted = false;
-                    let liveStartAttempted = false;
-                    const liveDecisions: Promise<void>[] = [];
-                    const startLiveDownload = () => {
-                        if (!liveUrl || liveStartAttempted || signal.aborted) return;
-                        liveStartAttempted = true;
-                        liveDecisions.push((async () => {
-                            try {
-                                // The same-origin endpoint already falls back to the
-                                // published artifact when the worker session has expired,
-                                // so a probe would only delay or suppress the handoff.
-                                await saveUrl(liveNavUrl, formattedTitle, { signal, forceNav: true });
-                                liveStarted = true;
-                                toast({
-                                    title: 'Fast download started',
-                                    description: 'The finished track is downloading now while its cloud copy is uploaded in parallel.'
-                                });
-                                setStatusBar((prev) => ({ ...prev, description: 'Handing to browser — cloud copy uploading…' }));
-                            } catch {}
-                        })());
-                    };
-                    if (mode === 'queue') {
-                        try {
-                            const outcome = await watchJob(job, setStatusBar, signal, { onLiveReady: startLiveDownload });
-                            await Promise.allSettled(liveDecisions);
-                            if (signal.aborted) return resolve();
-                            if (!outcome) throw new Error('download monitoring ended before completion');
-                            if (outcome.stage === 'error') throw new Error(outcome.error ?? 'Download failed');
-                            if (liveStarted) finishProduced(outcome);
-                            else await saveProduced(outcome);
-                        } catch (e) {
-                            axios.post('/api/job-status', { id: job }).catch(() => {});
-                            throw e;
-                        }
-                    } else {
-                        const watch = watchJob(job, setStatusBar, signal);
-                        try {
-                            await saveProduced();
-                        } catch (e) {
-                            // tell the server to stop producing, then rethrow for the toast
-                            axios.post('/api/job-status', { id: job }).catch(() => {});
-                            throw e;
-                        } finally {
-                            void watch;
-                        }
-                    }
+                    await produceAndDeliver({
+                        job,
+                        kind: 'track',
+                        source,
+                        filename: formattedTitle,
+                        mode,
+                        live: !!res.data?.data?.liveUrl,
+                        signal,
+                        setStatusBar,
+                        toast
+                    });
+                    resolve();
                 } catch (e) {
                     if (e instanceof AxiosError && e.code === 'ERR_CANCELED') resolve();
                     else {
-                        const message = errDesc(e);
-                        toast({
-                            title: /region limitations|region-locked|not available in this region/i.test(message) ? 'Region unavailable' : 'Error',
-                            description: message,
-                            action: (
-                                <ToastAction altText='Copy Stack' onClick={() => navigator.clipboard.writeText((e as Error).stack!)}>
-                                    Copy Stack
-                                </ToastAction>
-                            )
-                        });
+                        toast(downloadFailureToast(e, sourceOf(result)));
                         resolve();
                     }
                 }
@@ -393,6 +659,10 @@ export const createDownloadJob = async (
             return;
         }
         activeTrackDownloads.add(zipDedupeKey);
+        if (!(await confirmLimitedPlatformIfNeeded(zipSource, formatTitle(result)))) {
+            activeTrackDownloads.delete(zipDedupeKey);
+            return;
+        }
 
         await createJob(setStatusBar, formattedZipTitle, DiscAlbumIcon, async () => {
             return new Promise<void>(async (resolve) => {
@@ -406,7 +676,10 @@ export const createDownloadJob = async (
                     description: 'Preparing album zip…',
                     onCancel: () => {
                         controller.abort();
-                        if (jobId) axios.post('/api/job-status', { id: jobId }).catch(() => {});
+                        if (jobId) {
+                            axios.post('/api/job-status', { id: jobId }).catch(() => {});
+                            removePendingDownload(jobId);
+                        }
                         resolve();
                     }
                 }));
@@ -427,71 +700,52 @@ export const createDownloadJob = async (
                             tokens: getServiceTokens() as Record<string, string>,
                             country,
                             zipName: formattedZipTitle,
-                            trackNamePattern: settings.trackName
+                            trackNamePattern: settings.trackName,
+                            albumArtSize: settings.albumArtSize,
+                            albumArtQuality: settings.albumArtQuality
                         },
                         { signal }
                     );
                     const job = res.data?.data?.job;
                     if (!job) throw new Error('zip job not created');
                     jobId = job;
+                    addPendingDownload({ jobId: job, kind: 'zip', source, filename: formattedZipTitle, title: formatTitle(result) });
                     // zips can be GBs — queue mode waits for the verified archive,
                     // then object storage serves the bytes rather than the web dyno.
                     const mode = res.data?.data?.mode;
                     const zipQueued = res.data?.data;
                     toast({
-                        title: zipQueued?.deduped ? 'Already queued' : zipQueued?.cached ? 'Album ready from cache' : mode === 'queue' ? 'Album queued for download' : 'Album download started',
-                        description: zipQueued?.deduped ? `${formatTitle(result)} is already in the download queue — the existing job will be used.` : formatTitle(result)
+                        title: zipQueued?.deduped
+                            ? 'Already queued'
+                            : zipQueued?.cached
+                              ? 'Album ready from cache'
+                              : zipQueued?.highPressure
+                                ? 'High demand — album queued'
+                                : mode === 'queue'
+                                  ? 'Album queued for download'
+                                  : 'Album download started',
+                        description: zipQueued?.deduped
+                            ? `${formatTitle(result)} is already in the download queue — the existing job will be used.`
+                            : zipQueued?.highPressure
+                              ? `We are under high pressure right now. This album is queued${zipQueued?.queuePosition ? ` at position ${zipQueued.queuePosition}` : ''} and will download automatically as soon as one of the ${zipQueued?.maxConcurrentDownloads ?? 3} active slots opens — please wait for your turn.`
+                              : formatTitle(result)
                     });
-                    const saveZip = async (outcome?: any) => {
-                        const result = await saveUrl(`/api/album-zip?job=${job}`, formattedZipTitle + '.zip', { signal, navIfNoPicker: true, forceNav: mode === 'queue' });
-                        if (result.method === 'aborted') {
-                            axios.post('/api/job-status', { id: job }).catch(() => {});
-                            return resolve();
-                        }
-                        if (outcome?.containsPreviews || outcome?.previewCount) {
-                            toast({
-                                title: 'Preview tracks included',
-                                description: `${source} only authorized preview audio for ${outcome.previewCount ?? 'some'} track(s). Preview entries are marked “(Preview)” inside the archive.`
-                            });
-                        }
-                        setStatusBar((prev) => ({ ...prev, progress: 100, description: 'Done — check your downloads' }));
-                        resolve();
-                    };
-                    if (mode === 'queue') {
-                        try {
-                            const outcome = await watchJob(job, setStatusBar, signal);
-                            if (signal.aborted) return resolve();
-                            if (!outcome) throw new Error('zip monitoring ended before completion');
-                            if (outcome.stage === 'error') throw new Error(outcome.error ?? 'Zip failed');
-                            await saveZip(outcome);
-                        } catch (e) {
-                            axios.post('/api/job-status', { id: job }).catch(() => {});
-                            throw e;
-                        }
-                    } else {
-                        const watch = watchJob(job, setStatusBar, signal);
-                        try {
-                            await saveZip();
-                        } catch (e) {
-                            axios.post('/api/job-status', { id: job }).catch(() => {});
-                            throw e;
-                        } finally {
-                            void watch;
-                        }
-                    }
+                    await produceAndDeliver({
+                        job,
+                        kind: 'zip',
+                        source,
+                        filename: formattedZipTitle,
+                        mode,
+                        live: false,
+                        signal,
+                        setStatusBar,
+                        toast
+                    });
+                    resolve();
                 } catch (e) {
                     if (e instanceof AxiosError && e.code === 'ERR_CANCELED') resolve();
                     else {
-                        const message = errDesc(e);
-                        toast({
-                            title: /region limitations|region-locked|not available in this region/i.test(message) ? 'Region unavailable' : 'Error',
-                            description: message,
-                            action: (
-                                <ToastAction altText='Copy Stack' onClick={() => navigator.clipboard.writeText((e as Error).stack!)}>
-                                    Copy Stack
-                                </ToastAction>
-                            )
-                        });
+                        toast(downloadFailureToast(e, sourceOf(result)));
                         resolve();
                     }
                 }

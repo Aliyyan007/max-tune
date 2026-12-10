@@ -41,7 +41,7 @@ async function fetchUpstream(url: string, extraHeaders: Record<string, string> =
 async function headSize(url: string, extraHeaders: Record<string, string> = {}) {
     try {
         const r = await axios.head(url, { headers: extraHeaders, timeout: 20000, maxRedirects: 5 });
-        return parseInt(r.headers['content-length'] ?? '0') || 0;
+        return parseInt(String(r.headers['content-length'] ?? '0')) || 0;
     } catch {
         return 0;
     }
@@ -115,7 +115,7 @@ async function resolveAndFetch(request: NextRequest, headOnly: boolean): Promise
             return new NextResponse(null, { headers: baseHeaders(info.format!, size) });
         }
         const upstream = await fetchUpstream(info.url!, { 'User-Agent': 'Mozilla/5.0' });
-        const size = parseInt(upstream.headers['content-length'] ?? '0') || 0;
+        const size = parseInt(String(upstream.headers['content-length'] ?? '0')) || 0;
         return new NextResponse(upstream.data as any, { headers: baseHeaders(info.format!, size) });
     }
 
@@ -151,7 +151,7 @@ async function resolveAndFetch(request: NextRequest, headOnly: boolean): Promise
             return new NextResponse(null, { headers: baseHeaders('m4a', size) });
         }
         const upstream = await fetchUpstream(previewUrl, { 'User-Agent': 'Mozilla/5.0' });
-        const size = parseInt(upstream.headers['content-length'] ?? '0') || 0;
+        const size = parseInt(String(upstream.headers['content-length'] ?? '0')) || 0;
         return new NextResponse(upstream.data as any, { headers: baseHeaders('m4a', size) });
     }
 

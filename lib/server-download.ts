@@ -15,6 +15,7 @@
 //                               Content-Length + Range resume (stagedRegistry TTL)
 import { spawn } from 'child_process';
 import { Readable, Transform, pipeline } from 'stream';
+import { pipeline as pipelineAsync } from 'stream/promises';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
@@ -25,11 +26,22 @@ import { resolveTidalTrack, resolveTidalPreview } from './platforms/tidal';
 import { getDownloadInfo } from './qobuz-dl-server';
 import { downloadAppleNative, resolveAmazonStreams, streamSpotifyNative, ffmpegBin } from './platforms/native-tools';
 import { downloadTokenPlan, pickToken, reportDownloadFailure, reportDownloadSuccess } from './token-pool';
+import {
+    AccountCapacityError,
+    accountCapacityPollMs,
+    fleetRotationOffset,
+    noteAccountFailure,
+    tryAcquireAccountLease,
+    type AccountLease
+} from './account-scheduler';
 import { Blowfish } from 'egoroof-blowfish';
 import { FlacRetagger, Mp3Retagger, FormatMismatchError, buildFFMetadata, flacPictureBlockBytes, buildId3v2 } from './media-taggers';
 import { DownloadError, type DownloadErrorKind, type PlatformSource, type RequestContext } from './platforms/types';
 import { isAllowedArtworkUrl } from './platforms/normalize';
 import { jobSet, queueEnabled } from './queue';
+import { amazonSegmentRanges } from './amazon-ranges';
+import { rmrfSafe } from './temp-cleanup';
+import { scanFileDecode as scanFileDecodeShared, type DecodeScanVerdict } from './audio-decode-validation';
 
 export interface DownloadSpec {
     source: PlatformSource | 'apple-preview' | 'spotify-native' | 'apple-native' | 'amazon-native';
@@ -56,11 +68,17 @@ export interface DownloadSpec {
     tokens?: Record<string, string>;
     country?: string;
     duration?: number;
+    albumArtSize?: number;
+    albumArtQuality?: number;
+    // Server-side execution correlation only (never part of the user-submitted
+    // download recipe). Lease holders use it so admin fleet views can connect
+    // account occupancy back to a queue job without storing provider tokens.
+    jobId?: string;
 }
 
 const CODEC: Record<string, { ext: string; codec: string }> = {
     FLAC: { ext: 'flac', codec: 'flac' },
-    WAV: { ext: 'wav', codec: 'pcm_s16le' },
+    WAV: { ext: 'wav', codec: 'pcm_s24le' },
     ALAC: { ext: 'm4a', codec: 'alac' },
     MP3: { ext: 'mp3', codec: 'libmp3lame' },
     AAC: { ext: 'm4a', codec: 'aac' },
@@ -130,9 +148,16 @@ const RE_PREVIEW = /preview|sample/i;
 
 export function classifyDlError(e: any): DownloadErrorKind {
     if (e instanceof DownloadError) return e.kind;
-    if (['region', 'entitlement', 'auth', 'unavailable', 'network', 'tool'].includes(e?.kind)) return e.kind;
+    if (['region', 'entitlement', 'auth', 'unavailable', 'network', 'tool', 'capacity'].includes(e?.kind)) return e.kind;
     const msg = `${e?.message ?? ''} ${e?.kind ?? ''}`;
+    if (/account.*(leased|cooling down)|capacity/i.test(msg) && /placed back in the queue|currently leased/i.test(msg)) return 'capacity';
     if (e instanceof FormatMismatchError) return 'tool';
+    // Wrapper-connectivity failures are transient infrastructure — never
+    // entitlement, never preview-eligible. amdl's "Failed to get token" means
+    // the lite-server is unreachable, not that the account lacks rights.
+    // Classifying as network lets the queue auto-retry: jobs heal themselves
+    // when the wrapper recovers instead of hard-failing into user-facing errors.
+    if (/wrapper|lite-server|failed to get token|not reachable|actively refused|unreachable network|response timed out|read fragment|decode mdat|decode moof|decode validation/i.test(msg)) return 'network';
     if (RE_PREVIEW.test(msg) && RE_REGION.test(msg)) return 'region';
     if (RE_REGION.test(msg)) return 'region';
     if (RE_ENTITLE.test(msg)) return 'entitlement';
@@ -185,7 +210,7 @@ class Semaphore {
         return this.inUse;
     }
 }
-export const pipelineSlots = new Semaphore(Number(process.env.MAX_PARALLEL_DOWNLOADS ?? 4));
+export const pipelineSlots = new Semaphore(Math.max(1, Number(process.env.MAX_PARALLEL_DOWNLOADS ?? 3) || 3));
 
 // ---------------- upstream producers ----------------
 
@@ -246,7 +271,7 @@ async function axiosStream(url: string, headers: Record<string, string> = {}, si
     const r = await axios.get(url, { responseType: 'stream', timeout: 300000, headers, maxRedirects: 5, signal });
     return {
         stream: r.data as Readable,
-        length: parseInt(r.headers['content-length'] ?? '0') || 0,
+        length: parseInt(String(r.headers['content-length'] ?? '0')) || 0,
         contentType: String(r.headers['content-type'] ?? ''),
         status: r.status
     };
@@ -540,7 +565,7 @@ async function* amazonRangeGen(baseUrl: string, ranges: string[]): AsyncGenerato
 }
 
 export function amazonRanges(segments: { initialization_range?: string | null; media_range?: string | null }[] | undefined): string[] {
-    return (segments ?? []).map((s) => s.media_range ?? s.initialization_range).filter((r): r is string => !!r && /^\d+-\d+$/.test(r));
+    return amazonSegmentRanges(segments);
 }
 
 const rangeEnd = (r: string) => parseInt(r.split('-')[1] ?? '0') || 0;
@@ -597,12 +622,14 @@ export async function spotifyPreview(id: string): Promise<string> {
 }
 
 function isPreviewFallbackCause(e: any): boolean {
-    // Region exhaustion is a licensing answer, not a tier downgrade: the user
-    // asked for a clear region error and no silent preview substitution in that
-    // case. Other terminal full-audio failures may still degrade to the same
-    // provider's authorized preview. Cancellation always stops work.
+    // Only deterministic account-level answers may degrade to a marked preview.
+    // Infrastructure failures (wrapper down, network loss, timeouts, tool
+    // crashes) are transient — a 30s clip would masquerade as success while a
+    // retry would have produced the full track. Region exhaustion is a
+    // licensing answer, not a tier downgrade. Cancellation always stops work.
     if (/cancelled/i.test(`${e?.kind ?? ''} ${e?.message ?? ''}`)) return false;
-    return classifyDlError(e) !== 'region';
+    const kind = classifyDlError(e);
+    return kind === 'entitlement' || kind === 'auth';
 }
 
 async function previewUpstream(source: string, trackId: string, signal?: AbortSignal): Promise<Upstream | null> {
@@ -654,7 +681,7 @@ async function resolveQobuz(id: string, quality: string, ctx: RequestContext) {
 }
 
 // Resolve the raw audio for ONE source — no fallback inside (the caller owns it).
-async function rawProduce(source: string, trackId: string, spec: DownloadSpec, ctx: RequestContext, signal?: AbortSignal): Promise<Upstream> {
+async function rawProduce(source: string, trackId: string, spec: DownloadSpec, ctx: RequestContext, signal?: AbortSignal, onProgress?: (bytes: number) => void): Promise<Upstream> {
     const { quality } = spec;
 
     if (source === 'deezer') {
@@ -755,14 +782,37 @@ async function rawProduce(source: string, trackId: string, spec: DownloadSpec, c
             throw new DownloadError('entitlement', 'Apple Music requires a media-user-token — configure one in the admin panel');
         }
         const aQ = quality === '27' ? 'alac-hi' : quality === '5' ? 'aac' : 'alac';
-        const r = await downloadAppleNative(trackId, aQ, {
-            appleMediaToken: spec.tokens?.appleMediaToken,
-            appleWrapper: spec.tokens?.appleWrapper,
-            isrc: spec.isrc,
-            title: spec.title,
-            artist: spec.artist,
-            signal
-        });
+        // Transient wrapper/CDN stalls are the dominant Apple failure mode and
+        // they recover on a fresh run — retry the whole native resolution once
+        // before the caller even considers a preview fallback. Deterministic
+        // failures (region locks, entitlement, missing auth) never retry.
+        let r: Awaited<ReturnType<typeof downloadAppleNative>> | null = null;
+        let appleErr: any = null;
+        for (let nativeAttempt = 0; nativeAttempt < 2; nativeAttempt++) {
+            try {
+                r = await serializeAppleNative(() =>
+                    downloadAppleNative(trackId, aQ, {
+                        appleMediaToken: spec.tokens?.appleMediaToken,
+                        appleWrapper: spec.tokens?.appleWrapper,
+                        isrc: spec.isrc,
+                        title: spec.title,
+                        artist: spec.artist,
+                        signal,
+                        onProgress
+                    })
+                );
+                break;
+            } catch (e: any) {
+                appleErr = e;
+                const msg = String(e?.message ?? e);
+                const deterministic = /region|storefront|entitlement|media-user-token|not available|cancelled/i.test(msg);
+                const transient = /amdl failed|response timed out|read fragment|decode mdat|wsarecv|ECONNRESET|ETIMEDOUT|unexpected EOF|fetch failed|timed out|TLS handshake|broken pipe/i.test(msg);
+                if (deterministic || !transient || nativeAttempt >= 1 || signal?.aborted) throw e;
+                console.warn(`[apple] native resolution failed transiently — one full retry before any preview fallback: ${msg.slice(0, 140)}`);
+                await new Promise((res) => setTimeout(res, 1500));
+            }
+        }
+        if (!r) throw appleErr ?? new Error('apple native resolution failed');
         const st = fs.statSync(r.file);
         // Native Apple output is always ALAC/AAC in .m4a — never trust a
         // mislabeled extension from the tool (and never announce mp3).
@@ -796,6 +846,21 @@ async function rawProduce(source: string, trackId: string, spec: DownloadSpec, c
 async function* singleGetGen(url: string): AsyncGenerator<Buffer> {
     const up = await axiosStream(url);
     yield* up.stream as any;
+}
+
+// The shared wrapper-lite is a single weak QEMU guest: parallel amdl decrypt
+// sessions interleave fragment round-trips on one vCPU and every session hits
+// amdl's internal response timeouts (observed as repeat mid-decrypt stalls at
+// the same positions under concurrent load, while solo downloads succeed).
+// Serialize native Apple resolutions within this worker process. Multi-worker
+// deployments should either run one apple-capable worker or place a faster
+// rootless wrapper near each worker — a distributed lock here would only
+// queue work the wrapper cannot parallelize anyway.
+let appleNativeChain: Promise<unknown> = Promise.resolve();
+function serializeAppleNative<T>(fn: () => Promise<T>): Promise<T> {
+    const run = appleNativeChain.then(fn);
+    appleNativeChain = run.catch(() => {});
+    return run;
 }
 
 // ---------------- single-source produce ----------------
@@ -850,16 +915,79 @@ function exhaustionError(source: string, failures: { kind: DownloadErrorKind; me
     return null;
 }
 
+/** Rotate candidates fleet-wide without changing priority semantics. User
+ * credentials remain first because they are explicit per-request intent;
+ * premium/unknown/env candidates rotate as one group and last-resort free or
+ * recently blocked accounts rotate only within their own trailing group. */
+async function fleetOrderedCandidates(poolPlatform: string, candidates: import('./token-pool').DownloadTokenCandidate[]) {
+    const rotate = async <T>(arr: T[]): Promise<T[]> => {
+        if (arr.length <= 1) return arr;
+        const offset = await fleetRotationOffset(poolPlatform, arr.length);
+        return [...arr.slice(offset), ...arr.slice(0, offset)];
+    };
+    const user = candidates.filter((c) => c.origin === 'user');
+    const primary = candidates.filter((c) => c.origin !== 'user' && !c.deprioritized);
+    const lastResort = candidates.filter((c) => c.origin !== 'user' && c.deprioritized);
+    return [...user, ...(await rotate(primary)), ...(await rotate(lastResort))];
+}
+
 /** Resolve full audio by trying every eligible playback account for the selected
- * platform. Known full-audio-blocked/free accounts are skipped; unknown accounts
- * are tried in rotation and real provider failures teach the pool which account
- * is region-limited, expired, or no longer entitled. */
-async function rawProduceAccountAware(source: string, trackId: string, spec: DownloadSpec, ctx: RequestContext, signal?: AbortSignal): Promise<Upstream> {
+ * platform. Account selection is coordinated through Redis leases, so horizontally
+ * scaled workers cannot independently pick the same account at the same moment.
+ * If every untried account is busy/cooling down the job is deferred as capacity
+ * work instead of falling back to a lower-quality preview prematurely. */
+async function rawProduceAccountAware(source: string, trackId: string, spec: DownloadSpec, ctx: RequestContext, signal?: AbortSignal, onProgress?: (bytes: number) => void): Promise<Upstream> {
     const rotation = ACCOUNT_ROTATION[source];
-    if (!rotation) return rawProduce(source, trackId, spec, ctx, signal);
+    if (!rotation) {
+        // Spotify full audio uses one connected librespot/OAuth session rather
+        // than a rotating pool. Model that session as one virtual fleet account
+        // so two workers cannot start parallel librespot streams even though
+        // each worker process also has local serialization.
+        if (source === 'spotify' || source === 'spotify-native') {
+            const holder = `${process.env.WORKER_ID ?? os.hostname()}:${spec.jobId ?? 'direct'}:${crypto.randomBytes(4).toString('hex')}`;
+            const acquired = await tryAcquireAccountLease({
+                platform: 'spotify',
+                token: 'connected-oauth-session',
+                label: 'connected OAuth/native session',
+                holder,
+                maxConcurrency: Math.max(1, Number(process.env.SPOTIFY_ACCOUNT_CONCURRENCY ?? 1) || 1)
+            }).catch((e) => {
+                throw new DownloadError('network', `Spotify fleet scheduler unavailable: ${e?.message ?? e}`);
+            });
+            if (acquired.status !== 'acquired') throw new AccountCapacityError('Spotify connected OAuth/native session', accountCapacityPollMs(acquired.retryAfterMs));
+            try {
+                const upstream = await rawProduce(source, trackId, spec, ctx, signal, onProgress);
+                if (!upstream.stream) {
+                    await acquired.lease.release().catch(() => false);
+                    return upstream;
+                }
+                let released = false;
+                const release = () => {
+                    if (released) return;
+                    released = true;
+                    void acquired.lease.release().catch(() => false);
+                };
+                const priorCleanup = upstream.cleanup;
+                upstream.cleanup = () => {
+                    try {
+                        priorCleanup?.();
+                    } finally {
+                        release();
+                    }
+                };
+                upstream.stream.once('close', release);
+                return upstream;
+            } catch (e) {
+                await acquired.lease.release().catch(() => false);
+                throw e;
+            }
+        }
+        return rawProduce(source, trackId, spec, ctx, signal, onProgress);
+    }
 
     const userToken = spec.tokens?.[rotation.tokenField];
-    const plan = downloadTokenPlan(source === 'apple-native' ? 'apple' : source === 'amazon-native' ? 'amazon' : source, rotation.envVar, userToken);
+    const poolPlatform = source === 'apple-native' ? 'apple' : source === 'amazon-native' ? 'amazon' : source;
+    const plan = downloadTokenPlan(poolPlatform, rotation.envVar, userToken);
     if (!plan.candidates.length) {
         if (plan.blockedAccounts) {
             throw new DownloadError(
@@ -867,54 +995,131 @@ async function rawProduceAccountAware(source: string, trackId: string, spec: Dow
                 `All active ${rotation.label} accounts in the server pool are currently marked free-tier or unable to produce full-track audio. A clearly marked ${rotation.label} preview will be used only if ${rotation.label} itself provides one.`
             );
         }
-        return rawProduce(source, trackId, spec, ctx, signal);
+        return rawProduce(source, trackId, spec, ctx, signal, onProgress);
     }
 
+    const candidates = await fleetOrderedCandidates(poolPlatform, plan.candidates);
     const failures: { kind: DownloadErrorKind; message: string }[] = [];
     let lastErr: any = null;
     let savedPreview: Upstream | null = null;
+    let capacitySkips = 0;
+    let capacityWaitMs = 0;
+    let accountsTried = 0;
     const discardUpstream = (upstream: Upstream) => {
         upstream.stream?.destroy();
         if (upstream.file) fs.unlink(upstream.file, () => {});
         upstream.cleanup?.();
     };
-    const poolPlatform = source === 'apple-native' ? 'apple' : source === 'amazon-native' ? 'amazon' : source;
-    for (let index = 0; index < plan.candidates.length; index++) {
-        const candidate = plan.candidates[index];
+    const bindLeaseToUpstream = (upstream: Upstream, lease: AccountLease): Upstream => {
+        // File-producing native paths (notably Apple/amdl) have completed the
+        // account-heavy work before returning. Stream-producing providers are
+        // still using the session/CDN transfer after resolution, so ownership
+        // remains bound until the stream closes. Renewal inside AccountLease
+        // covers long transfers; close/release is idempotent.
+        if (!upstream.stream) {
+            void lease.release().catch(() => false);
+            return upstream;
+        }
+        let released = false;
+        const release = () => {
+            if (released) return;
+            released = true;
+            void lease.release().catch(() => false);
+        };
+        const priorCleanup = upstream.cleanup;
+        upstream.cleanup = () => {
+            try {
+                priorCleanup?.();
+            } finally {
+                release();
+            }
+        };
+        upstream.stream.once('close', release);
+        return upstream;
+    };
+
+    for (let index = 0; index < candidates.length; index++) {
+        const candidate = candidates[index];
         if (signal?.aborted) throw new Error('cancelled');
-        const pinnedTokens = { ...(spec.tokens ?? {}), [rotation.tokenField]: candidate.token } as Record<string, string>;
-        const pinnedSpec: DownloadSpec = { ...spec, tokens: pinnedTokens };
-        const pinnedCtx: RequestContext = { ...ctx, tokens: { ...(ctx.tokens as any), [rotation.tokenField]: candidate.token } };
+        const leaseLost = new AbortController();
+        const attemptSignal = AbortSignal.any([...(signal ? [signal] : []), leaseLost.signal]);
+        const holder = `acct:${spec.jobId ?? 'direct'}:${crypto.randomBytes(6).toString('hex')}`;
+        let lease: AccountLease | null = null;
         try {
-            const upstream = await rawProduce(source, trackId, pinnedSpec, pinnedCtx, signal);
+            const acquired = await tryAcquireAccountLease({
+                platform: poolPlatform,
+                token: candidate.token,
+                holder,
+                label: candidate.label,
+                origin: candidate.origin,
+                onLeaseLost: () => leaseLost.abort(new Error('playback account lease lost during resolution'))
+            }).catch((e: any) => {
+                throw new DownloadError('network', `account scheduler unavailable for ${rotation.label}: ${e?.message ?? e}`);
+            });
+            if (acquired.status !== 'acquired') {
+                capacitySkips++;
+                capacityWaitMs = capacityWaitMs ? Math.min(capacityWaitMs, acquired.retryAfterMs) : acquired.retryAfterMs;
+                continue;
+            }
+            lease = acquired.lease;
+            accountsTried++;
+
+            const pinnedTokens = { ...(spec.tokens ?? {}), [rotation.tokenField]: candidate.token } as Record<string, string>;
+            const pinnedSpec: DownloadSpec = { ...spec, tokens: pinnedTokens };
+            const pinnedCtx: RequestContext = { ...ctx, tokens: { ...(ctx.tokens as any), [rotation.tokenField]: candidate.token } };
+            const produced = await rawProduce(source, trackId, pinnedSpec, pinnedCtx, attemptSignal, onProgress);
+            const upstream = bindLeaseToUpstream(produced, lease);
+            lease = null;
             const previewOnly = !!upstream.isPreview || looksLikePreview(upstream, pinnedSpec);
             // A preview-length response is not proof that every account is
             // preview-only. Keep walking the pool so a premium/capable account
             // can serve the full track; the final candidate may still return
             // the same provider's explicitly labeled preview.
-            if (previewOnly && index < plan.candidates.length - 1) {
+            if (previewOnly && index < candidates.length - 1) {
                 if (!savedPreview) savedPreview = upstream;
                 else discardUpstream(upstream);
                 const message = `${rotation.label} returned only a preview-length asset for this account`;
                 failures.push({ kind: 'entitlement', message });
                 if (candidate.origin === 'pool') reportDownloadFailure(poolPlatform, candidate.token, 'entitlement', message);
+                await noteAccountFailure({ platform: poolPlatform, token: candidate.token, kind: 'entitlement', message, label: candidate.label, origin: candidate.origin }).catch(() => {});
                 continue;
             }
             if (!previewOnly && candidate.origin === 'pool') reportDownloadSuccess(poolPlatform, candidate.token);
             if (savedPreview && savedPreview !== upstream) discardUpstream(savedPreview);
             return upstream;
         } catch (e: any) {
-            lastErr = e;
-            const kind = classifyDlError(e);
-            const message = String(e?.message ?? 'download failed').slice(0, 240);
-            failures.push({ kind, message });
-            if (candidate.origin === 'pool') reportDownloadFailure(poolPlatform, candidate.token, kind, message);
+            // Capacity skips are control-flow, not provider failures. Anything
+            // else teaches both the legacy pool health model and the fleet
+            // scheduler's cooldown model.
+            if (!(e instanceof DownloadError && e.kind === 'network' && String(e.message).startsWith('account scheduler unavailable'))) {
+                lastErr = e;
+                const leaseWasLost = lease?.isLost() || leaseLost.signal.aborted;
+                const kind: DownloadErrorKind = leaseWasLost ? 'network' : classifyDlError(e);
+                const message = (leaseWasLost ? 'playback account lease was lost while the provider resolution was active' : String(e?.message ?? 'download failed')).slice(0, 240);
+                failures.push({ kind, message });
+                if (!leaseWasLost) {
+                    if (candidate.origin === 'pool') reportDownloadFailure(poolPlatform, candidate.token, kind, message);
+                    await noteAccountFailure({ platform: poolPlatform, token: candidate.token, kind, message, label: candidate.label, origin: candidate.origin }).catch(() => {});
+                }
+            } else {
+                throw e;
+            }
+        } finally {
+            if (lease) await lease.release().catch(() => false);
         }
+    }
+
+    // Busy accounts are untried capacity, not evidence of region/entitlement
+    // exhaustion. Defer the job even when another account already failed: the
+    // busy account may be the one that can serve full audio correctly.
+    if (capacitySkips) {
+        if (savedPreview) discardUpstream(savedPreview);
+        throw new AccountCapacityError(rotation.label, accountCapacityPollMs(capacityWaitMs));
     }
 
     const regionFailures = failures.some((f) => f.kind === 'region');
     const entitlementFailures = failures.some((f) => f.kind === 'entitlement');
-    const exhausted = exhaustionError(source, failures, plan.candidates.length);
+    const exhausted = exhaustionError(source, failures, accountsTried || candidates.length);
     if (!regionFailures && entitlementFailures && savedPreview) return savedPreview;
     if (savedPreview) discardUpstream(savedPreview);
     if (exhausted) throw exhausted;
@@ -926,7 +1131,7 @@ async function rawProduceAccountAware(source: string, trackId: string, spec: Dow
 // tier cannot unlock the full recording, use that same provider's authorized
 // preview asset and mark it explicitly. Hidden/truncated previews are still
 // rejected; they must never be mistaken for complete tracks.
-export async function produceTrackStream(spec: DownloadSpec, signal?: AbortSignal): Promise<Upstream> {
+export async function produceTrackStream(spec: DownloadSpec, signal?: AbortSignal, onProgress?: (bytes: number) => void): Promise<Upstream> {
     const ctx: RequestContext = { tokens: (spec.tokens ?? {}) as any, country: spec.country };
     if (signal?.aborted) throw new Error('cancelled');
     // per-source budget — a wedged RESOLVE (dead wrapper, hanging CDN) mustn't
@@ -939,7 +1144,7 @@ export async function produceTrackStream(spec: DownloadSpec, signal?: AbortSigna
     let up: Upstream;
     try {
         try {
-            up = await rawProduceAccountAware(String(spec.source), String(spec.id), spec, ctx, srcSig);
+            up = await rawProduceAccountAware(String(spec.source), String(spec.id), spec, ctx, srcSig, onProgress);
         } catch (e: any) {
             // The source-resolution timeout aborts srcSig. Preview fallback must
             // not inherit that aborted signal — it is a fresh degraded resolve,
@@ -957,37 +1162,6 @@ export async function produceTrackStream(spec: DownloadSpec, signal?: AbortSigna
     // preview. Mid-transfer truncations still fail validation later.
     if (!up.isPreview && looksLikePreview(up, spec)) up.isPreview = true;
     return up;
-}
-
-// Buffered variant kept for the queue worker + zip route — drains the resolved
-// stream (single source of truth) and applies the CENC decrypt when present.
-export async function produceTrackBytes(spec: DownloadSpec): Promise<{ data: Buffer; format: string; servedBy?: string }> {
-    const up = await produceTrackStream(spec);
-    let data: Buffer;
-    let format = up.format;
-    if (up.file) {
-        data = fs.readFileSync(up.file);
-        fs.unlink(up.file, () => {});
-    } else {
-        const chunks: Buffer[] = [];
-        for await (const c of up.stream!) chunks.push(c as Buffer);
-        data = Buffer.concat(chunks);
-    }
-    up.cleanup?.();
-    if (up.decryptKey) {
-        const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dec-'));
-        try {
-            const enc = path.join(dir, `in.${EXT_OF_FORMAT[format] ?? 'mp4'}`);
-            const dec = path.join(dir, 'dec.mp4');
-            fs.writeFileSync(enc, data);
-            await runFfmpeg(['-y', '-decryption_key', up.decryptKey, '-i', enc, '-c', 'copy', dec]);
-            data = fs.readFileSync(dec);
-            format = 'mp4';
-        } finally {
-            fs.rmSync(dir, { recursive: true, force: true });
-        }
-    }
-    return { data, format, servedBy: up.servedBy };
 }
 
 // ---------------- ffmpeg ----------------
@@ -1027,23 +1201,37 @@ export function runFfmpegStream(args: string[], input: Readable, childRef?: { p?
         const p = spawn(ffmpegBin(), args, { windowsHide: true, stdio: ['pipe', 'ignore', 'pipe'] });
         if (childRef) childRef.p = p;
         let err = '';
+        let settled = false;
+        const finish = (e?: Error) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(kill);
+            if (e) reject(e);
+            else resolve();
+        };
         const kill = setTimeout(() => {
-            p.kill('SIGKILL');
-            reject(new Error('ffmpeg timed out'));
+            try {
+                p.kill('SIGKILL');
+            } catch {}
+            finish(new Error('ffmpeg timed out'));
         }, timeoutMs);
         p.stderr.on('data', (d) => (err = (err + d.toString()).slice(-4000)));
         // EPIPE on stdin happens when ffmpeg dies early — the close handler
-        // reports the real error; swallowing it here avoids a second uncaught
+        // reports the real error; swallowing it here avoids a second uncaught.
         p.stdin.on('error', () => {});
-        pipeline(input, p.stdin, () => {});
-        p.on('error', (e) => {
-            clearTimeout(kill);
-            reject(e);
+        pipeline(input, p.stdin, (inputErr) => {
+            if (!inputErr) return;
+            // A provider/CDN reset must never become a "successful" truncated
+            // encode. Kill ffmpeg and fail the job with the upstream cause.
+            try {
+                p.kill('SIGKILL');
+            } catch {}
+            finish(new DownloadError('network', `upstream stream failed while feeding ffmpeg: ${inputErr.message}`));
         });
+        p.on('error', (e) => finish(e));
         p.on('close', (code) => {
-            clearTimeout(kill);
-            if (code === 0) resolve();
-            else reject(new Error(`ffmpeg exit ${code}: ${err.slice(-800)}`));
+            if (code === 0) finish();
+            else finish(new Error(`ffmpeg exit ${code}: ${err.slice(-800)}`));
         });
     });
 }
@@ -1096,19 +1284,78 @@ export function probeFileDuration(file: string): Promise<number> {
     });
 }
 
-// Probe a file's real audio codec (manifests lie — Tidal serves FLAC inside fMP4).
-function probeAudioCodec(file: string): Promise<string> {
+// ---------------- post-production integrity validation ----------------
+// Bitstream damage can survive production without tripping any hard error:
+// Apple's amdl fragment-decrypt pipeline can mux wrongly-decrypted frames
+// into a container that parses fine yet degrades into static mid-track
+// (observed on a full-length 5:16 ALAC: "[alac] invalid samples per frame"
+// deep into an otherwise valid-looking m4a — transient wrapper/network damage
+// during fragment decryption). Tagging then copies those damaged frames
+// verbatim (codec copy) and the poisoned artifact gets published to the cache,
+// so every later download serves the same corruption. A full decode pass is
+// the honest check: ffmpeg parses every frame and reports bitstream damage on
+// stderr at error level. Note `-xerror` does NOT make such mid-stream decode
+// errors fatal (exit stays 0) — stderr content is the detection signal.
+//
+// Known limitation, deliberate: frames that are grammatically valid but
+// acoustically wrong (noise-filled PCM / Rice-coded payloads) decode cleanly,
+// and ffmpeg's FLAC error concealment absorbs some damaged frames silently.
+// This gate catches bitstream/container damage — the observed failure mode —
+// not semantic audio corruption.
+//
+// The check is best-effort hardening, NEVER a new failure mode: when ffmpeg
+// cannot run, times out, or the scan is environmentally inconclusive the
+// artifact passes. Genuine decode errors raise a retryable 'network'-class
+// failure so the queue regenerates the artifact from scratch instead of
+// publishing poison.
+export type { DecodeScanVerdict };
+
+// Keep the historical server-download API while sharing the implementation
+// with native producers (notably Apple, which must reject a corrupt ALAC
+// before deciding whether AAC is the best valid rendition).
+export function scanFileDecode(
+    file: string,
+    opts: { timeoutMs?: number; childRef?: { p?: any } } = {}
+): Promise<{ verdict: DecodeScanVerdict; detail?: string }> {
+    return scanFileDecodeShared(file, ffmpegBin(), opts);
+}
+
+// Validate a completed artifact file. Throws a retryable DownloadError when
+// the bitstream is provably damaged; returns silently when the file is clean
+// or the scan was inconclusive. Escape hatch: DECODE_VALIDATE=0.
+export async function validateProducedAudio(file: string, childRef?: { p?: any }): Promise<void> {
+    if (process.env.DECODE_VALIDATE === '0') return;
+    const scan = await scanFileDecode(file, { childRef });
+    if (scan.verdict === 'corrupt') {
+        // 'network' class is deliberate: the damage origin is transient
+        // transport/decrypt flake, the error must route into the queue's
+        // retry path (worker retriableFailure) — never into a terminal state
+        // that would cache-poison or hard-fail a reproducible artifact.
+        throw new DownloadError('network', `produced artifact failed decode validation (${scan.detail ?? 'bitstream damage'}) — the artifact is corrupt and must be re-produced`);
+    }
+    if (scan.verdict === 'inconclusive' && scan.detail) {
+        console.warn(`[validate] decode scan inconclusive for ${path.basename(file)} — accepting artifact unverified: ${scan.detail}`);
+    }
+}
+
+// Probe a file's real audio codec (container extensions alone cannot distinguish
+// AAC from ALAC inside m4a). Used only when an explicit lossless recipe needs
+// proof that it is not dressing lossy audio in a lossless container.
+function probeAudioCodec(file: string, decryptKey?: string): Promise<string> {
     return new Promise((resolve) => {
-        const p = spawn(ffmpegBin(), ['-hide_banner', '-i', file], { windowsHide: true });
+        const args = ['-hide_banner'];
+        if (decryptKey) args.push('-decryption_key', decryptKey);
+        args.push('-i', file);
+        const p = spawn(ffmpegBin(), args, { windowsHide: true });
         let err = '';
         p.stderr.on('data', (d) => (err += d.toString()));
         p.on('close', () => resolve(err.match(/Audio:\s*([a-zA-Z0-9_]+)/)?.[1]?.toLowerCase() ?? ''));
+        p.on('error', () => resolve(''));
         setTimeout(() => {
             try {
                 p.kill('SIGKILL');
             } catch {}
-            resolve('');
-        }, 15000);
+        }, 15000).unref?.();
     });
 }
 
@@ -1145,7 +1392,9 @@ export function buildTagArgs(opts: {
     if (skipRecode) args.push('-c:a', 'copy');
     else {
         args.push('-c:a', CODEC[spec.codec]?.codec ?? 'copy');
-        if (spec.bitrate) args.push('-b:a', `${spec.bitrate}k`);
+        const lossyDefaultBitrate: Record<string, number> = { MP3: 320, AAC: 320, OGG: 320, OPUS: 256 };
+        const bitrate = spec.bitrate ?? lossyDefaultBitrate[spec.codec];
+        if (bitrate) args.push('-b:a', `${bitrate}k`);
         if (spec.codec === 'OPUS') args.push('-vbr', 'on');
     }
     if (outExt === 'mp3') args.push('-id3v2_version', '3');
@@ -1198,17 +1447,39 @@ export async function fetchArtworkBuf(url: string): Promise<Buffer> {
     throw new Error('artwork redirected too many times');
 }
 
+export async function processArtworkBuf(input: Buffer, opts: { albumArtSize?: number; albumArtQuality?: number } = {}): Promise<Buffer> {
+    const maxSize = opts.albumArtSize;
+    const quality = opts.albumArtQuality;
+    if (!maxSize && quality === undefined) return input;
+    try {
+        const sharp = (await import('sharp')).default;
+        let image = sharp(input).rotate();
+        const meta = await image.metadata();
+        const resizeNeeded = !!maxSize && ((meta.width ?? 0) > maxSize || (meta.height ?? 0) > maxSize);
+        const compressNeeded = quality !== undefined && quality < 1;
+        if (!resizeNeeded && !compressNeeded) return input;
+        if (resizeNeeded) image = image.resize({ width: maxSize, height: maxSize, fit: 'inside', withoutEnlargement: true });
+        return await image.flatten({ background: '#ffffff' }).jpeg({ quality: Math.max(10, Math.min(100, Math.round((quality ?? 1) * 100))), mozjpeg: true }).toBuffer();
+    } catch {
+        // Artwork transformation is presentation metadata, not audio integrity:
+        // a sharp/platform failure must not cost the user the download itself.
+        return input;
+    }
+}
+
 async function fetchArt(spec: DownloadSpec, outExt: string, doTags: boolean): Promise<Buffer | null> {
     if (!doTags || !spec.artUrl || ['wav', 'webm'].includes(outExt)) return null;
-    const url = normalizeArtUrl(spec.artUrl)!;
-    const hit = artCache.get(url);
+    const url = normalizeArtUrl(spec.artUrl);
+    if (!url) return null;
+    const artKey = `${url}|${spec.albumArtSize ?? ''}|${spec.albumArtQuality ?? ''}`;
+    const hit = artCache.get(artKey);
     if (hit && Date.now() - hit.at < ART_TTL) return hit.p;
     const p = Promise.race([
-        fetchArtworkBuf(url),
+        fetchArtworkBuf(url).then((buf) => processArtworkBuf(buf, spec)),
         // a slow art CDN must not stall the headers path — proceed untagged-art
         new Promise<Buffer>((_, rej) => setTimeout(() => rej(new Error('art timeout')), 20000))
     ]).catch(() => null);
-    artCache.set(url, { at: Date.now(), p });
+    artCache.set(artKey, { at: Date.now(), p });
     if (artCache.size > 200) {
         const cutoff = Date.now() - ART_TTL;
         for (const [k, v] of artCache) if (v.at < cutoff) artCache.delete(k);
@@ -1231,52 +1502,20 @@ function pickOutput(spec: DownloadSpec, inExt: string) {
     return { sourceMode, outExt, skipRecode, doTags };
 }
 
-// Apply metadata + art + optional transcode on a BUFFER — single ffmpeg pass.
-// Kept for the queue worker + zip path; the GET hot path uses streams.
-export async function tagAndEncode(input: Buffer, inputFormat: string, spec: DownloadSpec): Promise<{ data: Buffer; ext: string }> {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tag-'));
-    try {
-        let inExt = EXT_OF_FORMAT[inputFormat] ?? 'flac';
-        const src = path.join(dir, `in.${inExt}`);
-        fs.writeFileSync(src, input);
-        if (spec.codec === 'SOURCE') {
-            // magic bytes first — saves an ffprobe spawn for common formats;
-            // ffprobe only runs when the head is ambiguous (e.g. raw aac)
-            const sniffed = sniffExt(input.subarray(0, 16));
-            if (sniffed) {
-                inExt = sniffed;
-            } else {
-                const codec = await probeAudioCodec(src);
-                const CODEC_EXT: Record<string, string> = { flac: 'flac', mp3: 'mp3', aac: 'm4a', alac: 'm4a', eac3: 'm4a', vorbis: 'ogg', opus: 'ogg', pcm_s16le: 'wav', pcm_s24le: 'wav' };
-                if (codec && CODEC_EXT[codec]) inExt = CODEC_EXT[codec];
-            }
-            if (inExt !== EXT_OF_FORMAT[inputFormat]) {
-                const fixed = path.join(dir, `in.${inExt}`);
-                fs.renameSync(src, fixed);
-            }
-        }
-        const inFile = fs.existsSync(src) ? src : path.join(dir, `in.${inExt}`);
-        const { outExt, skipRecode, doTags } = pickOutput(spec, inExt);
-        if (skipRecode && !doTags) return { data: input, ext: outExt };
+const LOSSLESS_RECIPE = new Set(['FLAC', 'WAV', 'ALAC']);
+const LOSSY_EXT = new Set(['mp3', 'ogg', 'opus', 'webm']);
+const LOSSY_CODEC = new Set(['mp3', 'aac', 'vorbis', 'opus', 'ac3', 'eac3', 'wma', 'amr_nb', 'amr_wb']);
 
-        const vorbisArt = ['ogg', 'opus'].includes(outExt);
-        const artBuf = await fetchArt(spec, outExt, doTags);
-        let metaFile: string | undefined;
-        if (doTags) {
-            metaFile = path.join(dir, 'meta.txt');
-            fs.writeFileSync(metaFile, buildFFMetadata(spec, artBuf && vorbisArt ? flacPictureBlock(artBuf) : undefined), 'utf-8');
-        }
-        let artFile: string | undefined;
-        if (artBuf && !vorbisArt) {
-            artFile = path.join(dir, 'art.jpg');
-            fs.writeFileSync(artFile, artBuf);
-        }
-        const outFile = path.join(dir, `out.${outExt}`);
-        await runFfmpeg(buildTagArgs({ inFile, outFile, spec, outExt, skipRecode, metaFile, artFile }));
-        return { data: fs.readFileSync(outFile), ext: outExt };
-    } finally {
-        fs.rmSync(dir, { recursive: true, force: true });
-    }
+// A lossless extension must never be used as cosmetic packaging for lossy
+// audio. Conversion for interoperability is valid only when the user keeps the
+// native SOURCE format or converts between honestly lossy formats.
+function assertHonestLosslessOutput(spec: DownloadSpec, inExt: string, actualCodec = '') {
+    if (!LOSSLESS_RECIPE.has(String(spec.codec))) return;
+    const lossy = LOSSY_EXT.has(inExt) || LOSSY_CODEC.has(actualCodec);
+    if (!lossy) return;
+    throw new Error(
+        `refusing lossy-to-lossless repackaging: the platform supplied ${actualCodec || inExt} audio, so ${spec.codec} output would misrepresent the quality. Use SOURCE/native output or choose an honestly lossless platform rendition.`
+    );
 }
 
 // ---------------- staged-file production ----------------
@@ -1298,7 +1537,10 @@ export async function stageToFile(spec: DownloadSpec, jobId: string | undefined,
     let up: Upstream | null = null;
     let dir = '';
     try {
-        up = upstream ?? (await produceTrackStream(spec, signal));
+        up = upstream ??
+            (await produceTrackStream(spec, signal, (bytes) => {
+                prog({ stage: 'downloading', received: bytes, unit: 'bytes' });
+            }));
         dir = fs.mkdtempSync(path.join(os.tmpdir(), 'stage-'));
     } catch (e) {
         // never leak a resolved upstream on setup failure
@@ -1323,7 +1565,7 @@ export async function stageToFile(spec: DownloadSpec, jobId: string | undefined,
         try {
             (up!.stream as any)?.destroy?.();
         } catch {}
-        fs.rmSync(dir, { recursive: true, force: true });
+        rmrfSafe(dir);
     };
     const disarmAbort = () => {
         if (abortFn) {
@@ -1352,7 +1594,9 @@ export async function stageToFile(spec: DownloadSpec, jobId: string | undefined,
             }
         }
 
-        const { outExt, skipRecode, doTags } = pickOutput(spec, inExt);
+        assertHonestLosslessOutput(spec, inExt);
+        const { outExt, skipRecode: initialSkipRecode, doTags } = pickOutput(spec, inExt);
+        let skipRecode = initialSkipRecode;
         const vorbisArt = ['ogg', 'opus'].includes(outExt);
         const artBuf = await artP;
         let metaFile: string | undefined;
@@ -1373,43 +1617,76 @@ export async function stageToFile(spec: DownloadSpec, jobId: string | undefined,
         // encode serial pass; production time ≈ max(download, encode) not sum
         const streamableIn = !noWork && !up.file && !!up.stream && !up.decryptKey && STREAMABLE_IN.has(inExt);
         if (streamableIn && !(outExt === 'mp3' && doTags)) {
+            // The encode consumes the provider stream directly, so this is both
+            // the download meter and the production meter. Without this tap the
+            // user sat on a static "processing" message for the entire transfer.
+            prog({ stage: 'downloading', total: up.contentLength, unit: 'bytes', received: 0 });
+            let received = 0;
+            let lastMirrored = 0;
+            const meter = new Transform({
+                transform(chunk: Buffer, _enc, cb) {
+                    received += chunk.length;
+                    if (jobId && received - lastMirrored >= 262144) {
+                        lastMirrored = received;
+                        setProgress(jobId, { received, total: up.contentLength, unit: 'bytes' });
+                    }
+                    this.push(chunk);
+                    cb();
+                },
+                flush(cb) {
+                    if (jobId) setProgress(jobId, { received, stage: 'processing', total: up.contentLength, unit: 'bytes' });
+                    cb();
+                }
+            });
+            const meteredInput = pipeline(up.stream!, meter, () => {}) as Readable;
             await runFfmpegStream(
                 buildTagArgs({ inFile: 'pipe:0', outFile, spec, outExt, skipRecode, metaFile, artFile }),
-                up.stream!,
+                meteredInput,
                 ffRef
             );
             const st = fs.statSync(outFile);
+            // Decode-gate BEFORE anything can publish/serve this file — once per
+            // produced artifact, while the abort wiring still owns child procs.
+            await validateProducedAudio(outFile, ffRef);
             disarmAbort();
             return { file: outFile, ext: outExt, size: st.size, dir, servedBy: up.servedBy, isPreview: up.isPreview };
         }
 
         // drain upstream → temp file (streams; progress = received/total)
         let src = path.join(dir, `in.${inExt}`);
-        prog({ stage: 'downloading', total: up.contentLength });
-        const fd = fs.openSync(src, 'w');
+        prog({ stage: 'downloading', total: up.contentLength, unit: 'bytes' });
         let received = 0;
-        try {
-            if (up.file) {
-                // already-materialized native output — move into the stage dir
-                fs.closeSync(fd);
-                fs.renameSync(up.file, src);
-                received = fs.statSync(src).size;
-            } else {
-                for await (const c of up.stream!) {
-                    if (signal?.aborted) throw new Error('cancelled');
-                    const b = c as Buffer;
-                    received += b.length;
-                    if (jobId && received - ((prog as any)._last ?? 0) > 262144) {
-                        (prog as any)._last = received;
+        if (up.file) {
+            // already-materialized native output — move into the stage dir
+            fs.renameSync(up.file, src);
+            received = fs.statSync(src).size;
+        } else {
+            // Stream through a meter into the file instead of fs.writeSync in a
+            // hot loop; synchronous writes serialize all three worker jobs on
+            // the event loop exactly when concurrency matters most.
+            let lastMirrored = 0;
+            const meter = new Transform({
+                transform(chunk: Buffer, _enc, cb) {
+                    if (signal?.aborted) {
+                        cb(new Error('cancelled'));
+                        return;
+                    }
+                    received += chunk.length;
+                    if (jobId && received - lastMirrored > 262144) {
+                        lastMirrored = received;
                         setProgress(jobId, { received });
                     }
-                    fs.writeSync(fd, b);
+                    this.push(chunk);
+                    cb();
                 }
-            }
-        } finally {
+            });
+            const abortUpstream = () => up.stream?.destroy(new Error('cancelled'));
+            signal?.addEventListener('abort', abortUpstream, { once: true });
             try {
-                fs.closeSync(fd);
-            } catch {}
+                await pipelineAsync(up.stream!, meter, fs.createWriteStream(src));
+            } finally {
+                signal?.removeEventListener('abort', abortUpstream);
+            }
         }
         if (jobId) setProgress(jobId, { received });
 
@@ -1436,8 +1713,27 @@ export async function stageToFile(spec: DownloadSpec, jobId: string | undefined,
             }
         }
 
+        // m4a/mp4 is a container, not a codec: Apple/Amazon can put AAC, ALAC,
+        // or EC3 in the same extension. Probe before an explicit lossless recipe
+        // is allowed to transcode it.
+        if (inExt === 'm4a' || inExt === 'mp4') {
+            const needsCodecProof = LOSSLESS_RECIPE.has(String(spec.codec)) || spec.codec === 'ALAC' || spec.codec === 'AAC';
+            if (needsCodecProof) {
+                const actualCodec = await probeAudioCodec(src, up.decryptKey);
+                assertHonestLosslessOutput(spec, inExt, actualCodec);
+                // Container equality cannot represent codec equality. Avoid a
+                // pointless same-codec generation pass for explicit ALAC/AAC
+                // recipes when the provider already supplied that exact codec.
+                if ((spec.codec === 'ALAC' && actualCodec === 'alac') || (spec.codec === 'AAC' && actualCodec === 'aac' && !spec.bitrate)) skipRecode = true;
+            }
+        }
+
         if (noWork && outExt === inExt) {
-            // nothing to do — serve the drained file directly
+            // nothing to do — serve the drained file directly. Passthrough is
+            // NOT exempt from the decode gate: a passthrough artifact is the
+            // provider/decryptor output byte-for-byte, exactly the shape the
+            // Apple fragment-corruption incident shipped in.
+            await validateProducedAudio(src, ffRef);
             disarmAbort();
             return { file: src, ext: outExt, size: fs.statSync(src).size, dir, servedBy: up.servedBy, isPreview: up.isPreview };
         }
@@ -1478,6 +1774,7 @@ export async function stageToFile(spec: DownloadSpec, jobId: string | undefined,
             );
         }
         const st = fs.statSync(outFile);
+        await validateProducedAudio(outFile, ffRef);
         disarmAbort();
         return { file: outFile, ext: outExt, size: st.size, dir, servedBy: up.servedBy, isPreview: up.isPreview };
     } catch (e) {
@@ -1515,7 +1812,7 @@ export async function streamTaggedTrack(spec: DownloadSpec, jobId?: string, sign
     };
     let up: Upstream | null = null;
     try {
-        up = await produceTrackStream(spec, signal);
+        up = await produceTrackStream(spec, signal, (bytes) => prog({ stage: 'downloading', received: bytes, unit: 'bytes' }));
     } catch (e) {
         release();
         throw e;
@@ -1550,7 +1847,7 @@ export async function streamTaggedTrack(spec: DownloadSpec, jobId?: string, sign
             try {
                 tee.destroy();
             } catch {}
-            fs.rmSync(teeDir, { recursive: true, force: true });
+            rmrfSafe(teeDir);
         };
         tee.on('error', kill);
         // Backpressure-safe tee: copying with a 'data' listener puts the source
@@ -1792,6 +2089,7 @@ export interface JobProgress {
     received: number;
     sent: number;
     total?: number;
+    unit?: 'bytes' | 'tracks';
     label?: string;
     error?: string;
     cancelled?: boolean;
@@ -1821,6 +2119,7 @@ function mirrorProgressRemote(id: string, p: JobProgress, stageChanged: boolean)
         received: p.received,
         sent: p.sent,
         total: p.total,
+        unit: p.unit,
         label: p.label,
         error: p.error,
         cancelled: p.cancelled ? '1' : undefined,
@@ -1921,7 +2220,7 @@ export function registerStaged(id: string | undefined, file: string, dir: string
     const prev = stagedRegistry.get(id);
     if (prev && prev.dir !== dir) {
         try {
-            fs.rmSync(prev.dir, { recursive: true, force: true });
+            rmrfSafe(prev.dir);
         } catch {}
     }
     stagedRegistry.set(id, { file, dir, size, at: Date.now() });
@@ -1929,7 +2228,7 @@ export function registerStaged(id: string | undefined, file: string, dir: string
         if (stagedRegistry.get(id)?.file === file) {
             stagedRegistry.delete(id);
             try {
-                fs.rmSync(dir, { recursive: true, force: true });
+                rmrfSafe(dir);
             } catch {}
         }
     }, STAGED_TTL_MS).unref();

@@ -61,7 +61,7 @@ export async function search(query: string, limit: number = 10, offset: number =
         headers: {
             'x-app-id': process.env.QOBUZ_APP_ID!,
             'x-user-auth-token': token,
-            'User-Agent': process.env.CORS_PROXY ? 'Qobuz-DL' : undefined
+            'User-Agent': process.env.CORS_PROXY ? 'MaxTune' : undefined
         },
         httpAgent: proxyAgent,
         httpsAgent: proxyAgent,
@@ -89,7 +89,7 @@ export async function getArtist(artistId: string, options?: APIOptionProps): Pro
             headers: {
                 'x-app-id': process.env.QOBUZ_APP_ID!,
                 'x-user-auth-token': token,
-                'User-Agent': process.env.CORS_PROXY ? 'Qobuz-DL' : undefined
+                'User-Agent': process.env.CORS_PROXY ? 'MaxTune' : undefined
             },
             httpAgent: proxyAgent,
             httpsAgent: proxyAgent,
@@ -125,7 +125,7 @@ export async function getArtistReleases(
         headers: {
             'x-app-id': process.env.QOBUZ_APP_ID!,
             'x-user-auth-token': token,
-            'User-Agent': process.env.CORS_PROXY ? 'Qobuz-DL' : undefined
+            'User-Agent': process.env.CORS_PROXY ? 'MaxTune' : undefined
         },
         httpAgent: proxyAgent,
         httpsAgent: proxyAgent,
@@ -150,7 +150,7 @@ export async function getAlbumInfo(album_id: string, options?: APIOptionProps) {
         headers: {
             'x-app-id': process.env.QOBUZ_APP_ID!,
             'x-user-auth-token': token,
-            'User-Agent': process.env.CORS_PROXY ? 'Qobuz-DL' : undefined
+            'User-Agent': process.env.CORS_PROXY ? 'MaxTune' : undefined
         },
         httpAgent: proxyAgent,
         httpsAgent: proxyAgent,
@@ -181,7 +181,7 @@ export async function getDownloadInfo(trackID: number, quality: string, options?
         headers: {
             'x-app-id': process.env.QOBUZ_APP_ID!,
             'x-user-auth-token': token,
-            'User-Agent': process.env.CORS_PROXY ? 'Qobuz-DL' : undefined
+            'User-Agent': process.env.CORS_PROXY ? 'MaxTune' : undefined
         },
         httpAgent: proxyAgent,
         httpsAgent: proxyAgent,

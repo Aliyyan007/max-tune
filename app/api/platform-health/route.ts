@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { getSetting, tokensFor } from '@/lib/token-pool';
 import { getTidalSession } from '@/lib/platforms/tidal';
+import { listRegisteredWrappers } from '@/lib/apple-wrapper-registry';
 import fs from 'fs';
 import path from 'path';
 
@@ -12,7 +13,7 @@ async function wrapperProbe(url: string): Promise<{ up: boolean; regions?: strin
         const t = setTimeout(() => ctrl.abort(), 10_000);
         const r = await fetch(`${url.replace(/\/$/, '')}/status`, { signal: ctrl.signal, cache: 'no-store' });
         clearTimeout(t);
-        if (!r.ok) return { up: true, detail: `wrapper answered HTTP ${r.status}` };
+        if (!r.ok) return { up: false, detail: `wrapper answered HTTP ${r.status}` };
         const j = await r.json().catch(() => null);
         const regions = j?.data?.regions ?? j?.regions;
         return { up: true, regions: Array.isArray(regions) ? regions : undefined, detail: 'wrapper reachable' };
@@ -47,7 +48,12 @@ export async function GET() {
     const spotifyMeta = !!(process.env.SPOTIFY_CLIENT_ID && process.env.SPOTIFY_CLIENT_SECRET);
     const appleToken = tokensFor('apple', 'APPLE_MEDIA_USER_TOKEN').length > 0;
     const wrapperUrl = getSetting('appleWrapperUrl') || process.env.APPLE_WRAPPER_URL || 'http://127.0.0.1:12340';
-    const wrapper = appleToken ? await wrapperSummary(wrapperUrl) : { up: false, count: 0, regions: [], detail: 'media user token missing' };
+    // Health must reflect the real fleet the worker will use: statically configured
+    // endpoints plus fresh self-registered decryptors. URLs themselves stay
+    // server-side; only counts/regions are exposed.
+    const registeredWrappers = appleToken ? await listRegisteredWrappers().catch(() => []) : [];
+    const allWrapperUrls = [...new Set([...wrapperUrl.split(',').map((u) => u.trim()).filter(Boolean), ...registeredWrappers.map((w) => w.url)])];
+    const wrapper = appleToken ? await wrapperSummary(allWrapperUrls.join(',')) : { up: false, count: 0, regions: [], detail: 'media user token missing' };
 
     const qobuzConfigured = !!(process.env.QOBUZ_APP_ID && process.env.QOBUZ_SECRET && process.env.QOBUZ_AUTH_TOKENS);
     const deezerConfigured = tokensFor('deezer', 'DEEZER_ARL').length > 0;

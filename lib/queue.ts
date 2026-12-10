@@ -12,32 +12,152 @@
 //   DownloadSpec.tokens for compatibility, so this matters operationally)
 import crypto from 'crypto';
 
-const UPSTASH_URL = (process.env.UPSTASH_REDIS_URL ?? '').replace(/\/$/, '');
-const UPSTASH_TOKEN = process.env.UPSTASH_REDIS_TOKEN ?? '';
+type UpstashEndpoint = {
+    url: string;
+    token: string;
+    label: string;
+};
+
+// Multiple independent Upstash accounts can be configured as a failover pool.
+// The primary variables remain supported; indexed variables and/or a JSON pool
+// add standby accounts:
+//   UPSTASH_REDIS_URL_2 / UPSTASH_REDIS_TOKEN_2
+//   UPSTASH_REDIS_ACCOUNTS='[{"url":"https://...","token":"..."}]'
+// REST_URL/REST_TOKEN aliases are accepted because Upstash's own dashboard uses
+// those names. Tokens are never logged.
+function upstashEndpoints(): UpstashEndpoint[] {
+    const out: UpstashEndpoint[] = [];
+    const seen = new Set<string>();
+    const add = (urlRaw: unknown, tokenRaw: unknown, label: string) => {
+        const url = String(urlRaw ?? '').trim().replace(/\/$/, '');
+        const token = String(tokenRaw ?? '').trim();
+        const identity = `${url}\0${token}`;
+        if (!url || !token || seen.has(identity)) return;
+        seen.add(identity);
+        out.push({ url, token, label });
+    };
+
+    add(
+        process.env.UPSTASH_REDIS_URL || process.env.UPSTASH_REDIS_REST_URL,
+        process.env.UPSTASH_REDIS_TOKEN || process.env.UPSTASH_REDIS_REST_TOKEN,
+        'primary'
+    );
+    for (let i = 2; i <= 16; i++) {
+        add(
+            process.env[`UPSTASH_REDIS_URL_${i}`] || process.env[`UPSTASH_REDIS_REST_URL_${i}`],
+            process.env[`UPSTASH_REDIS_TOKEN_${i}`] || process.env[`UPSTASH_REDIS_REST_TOKEN_${i}`],
+            `standby-${i}`
+        );
+    }
+
+    const rawPool = String(process.env.UPSTASH_REDIS_ACCOUNTS ?? '').trim();
+    if (rawPool) {
+        try {
+            const parsed = JSON.parse(rawPool);
+            const arr = Array.isArray(parsed) ? parsed : [parsed];
+            for (const [i, item] of arr.entries()) {
+                add(item?.url ?? item?.rest_url ?? item?.restUrl, item?.token ?? item?.rest_token ?? item?.restToken, `pool-${i + 1}`);
+            }
+        } catch {
+            // Malformed optional pool JSON must not disable the primary backend.
+        }
+    }
+    return out;
+}
+
+const UPSTASH_ENDPOINTS = upstashEndpoints();
+let activeEndpointIndex = 0;
+const endpointCooldownUntil = new Array(UPSTASH_ENDPOINTS.length).fill(0);
+const UPSTASH_FAILOVER_COOLDOWN_MS = Math.max(60_000, Number(process.env.UPSTASH_FAILOVER_COOLDOWN_MS ?? 6 * 60 * 60 * 1000) || 6 * 60 * 60 * 1000);
+const UPSTASH_RATE_LIMIT_COOLDOWN_MS = Math.max(10_000, Number(process.env.UPSTASH_RATE_LIMIT_COOLDOWN_MS ?? 2 * 60 * 1000) || 2 * 60 * 1000);
 
 export const QUEUE_GENERIC = 'q:dl:generic';
 export const QUEUE_APPLE = 'q:dl:apple';
 export const INFLIGHT = 'q:dl:inflight';
 export const DELAYED = 'q:dl:delayed';
 export const LEASE_MS = Number(process.env.JOB_LEASE_MS ?? 120_000);
+// Global production concurrency across EVERY worker process. Per-worker
+// concurrency alone is not a correctness boundary on horizontally scaled
+// deployments; the Redis claim script below enforces this value atomically.
+export const GLOBAL_MAX_INFLIGHT = Math.max(1, Number(process.env.GLOBAL_MAX_INFLIGHT ?? 3) || 3);
+
+// Per-capability inflight caps. A single global number is the correct default
+// for one worker, but horizontally scaled fleets need independent lanes:
+// apple jobs serialize per wrapper/account, so without a separate cap a burst
+// of apple jobs could occupy every global slot and starve generic platforms.
+// Both default to the global cap — behavior is unchanged unless the operator
+// configures the fleet-specific variables.
+export function inflightCapFor(queue: string): number {
+    const fallback = GLOBAL_MAX_INFLIGHT;
+    const raw = queue === QUEUE_APPLE ? process.env.GLOBAL_MAX_INFLIGHT_APPLE : process.env.GLOBAL_MAX_INFLIGHT_GENERIC;
+    return Math.max(1, Number(raw ?? fallback) || fallback);
+}
+
+export function totalInflightCapacity(): number {
+    return inflightCapFor(QUEUE_GENERIC) + inflightCapFor(QUEUE_APPLE);
+}
 
 export function queueEnabled() {
-    return !!(UPSTASH_URL && UPSTASH_TOKEN);
+    return UPSTASH_ENDPOINTS.length > 0;
+}
+
+export function upstashPoolStatus() {
+    return {
+        endpoints: UPSTASH_ENDPOINTS.length,
+        active: UPSTASH_ENDPOINTS.length ? activeEndpointIndex + 1 : 0,
+        activeLabel: UPSTASH_ENDPOINTS[activeEndpointIndex]?.label
+    };
+}
+
+function selectUpstashEndpoint(): number {
+    if (!UPSTASH_ENDPOINTS.length) return -1;
+    const now = Date.now();
+    if (endpointCooldownUntil[activeEndpointIndex] <= now) return activeEndpointIndex;
+    for (let step = 1; step <= UPSTASH_ENDPOINTS.length; step++) {
+        const idx = (activeEndpointIndex + step) % UPSTASH_ENDPOINTS.length;
+        if (endpointCooldownUntil[idx] <= now) {
+            activeEndpointIndex = idx;
+            return idx;
+        }
+    }
+    return activeEndpointIndex;
+}
+
+function failoverReason(e: any): string | null {
+    const status = Number(e?.status ?? 0);
+    const msg = String(e?.message ?? '').toLowerCase();
+    if (/max requests limit|request limit|quota|usage limit/.test(msg)) return 'request quota exhausted';
+    if ([401, 403].includes(status) || /unauthorized|forbidden|invalid token|authentication|wrong password|noauth/.test(msg)) return 'authentication rejected';
+    if (status === 429 || /too many requests|rate limit/.test(msg)) return 'transient rate limit';
+    return null;
+}
+
+function noteEndpointFailure(idx: number, reason: string) {
+    if (!UPSTASH_ENDPOINTS.length) return;
+    const cooldownMs = reason === 'transient rate limit' ? UPSTASH_RATE_LIMIT_COOLDOWN_MS : UPSTASH_FAILOVER_COOLDOWN_MS;
+    endpointCooldownUntil[idx] = Date.now() + cooldownMs;
+    const before = activeEndpointIndex;
+    const after = selectUpstashEndpoint();
+    if (after !== idx && after !== before) {
+        console.warn(`[queue] Upstash ${UPSTASH_ENDPOINTS[idx]?.label ?? `endpoint-${idx + 1}`} unavailable (${reason}); failing over to ${UPSTASH_ENDPOINTS[after]?.label ?? `endpoint-${after + 1}`}`);
+    } else if (after === idx) {
+        console.warn(`[queue] Upstash ${UPSTASH_ENDPOINTS[idx]?.label ?? `endpoint-${idx + 1}`} unavailable (${reason}); no healthy standby endpoint is currently configured`);
+    }
 }
 
 export function queueFor(source: string): string {
     return source === 'apple' || source === 'apple-native' ? QUEUE_APPLE : QUEUE_GENERIC;
 }
 
-async function commandOnce(args: (string | number)[], transport: 'post' | 'get'): Promise<any> {
-    const headers: Record<string, string> = { Authorization: `Bearer ${UPSTASH_TOKEN}` };
+async function commandOnce(endpoint: UpstashEndpoint, args: (string | number)[], transport: 'post' | 'get'): Promise<any> {
+    const headers: Record<string, string> = { Authorization: `Bearer ${endpoint.token}` };
     let res: Response;
     if (transport === 'post') {
         headers['Content-Type'] = 'application/json';
-        res = await fetch(UPSTASH_URL, { method: 'POST', headers, body: JSON.stringify(args.map(String)) });
+        res = await fetch(endpoint.url, { method: 'POST', headers, body: JSON.stringify(args.map(String)) });
     } else {
         const path = args.map((a) => encodeURIComponent(String(a))).join('/');
-        res = await fetch(`${UPSTASH_URL}/${path}`, { headers });
+        res = await fetch(`${endpoint.url}/${path}`, { headers });
     }
     const text = await res.text();
     let data: any = null;
@@ -57,19 +177,40 @@ async function commandOnce(args: (string | number)[], transport: 'post' | 'get')
 
 // Low-level command helper. POST keeps long Lua scripts/payloads out of URLs;
 // GET is retained as a compatibility fallback for older REST proxies.
+//
+// Failover is deliberately limited to deterministic rejection errors (quota,
+// rate-limit or authentication). Network ambiguity does NOT fail over: a write
+// may have committed before a dropped response, and blindly replaying it into
+// another independent Redis database would create split-brain job state. A
+// deterministic Upstash rejection means the command did not execute, so the
+// same command can be retried on the standby endpoint. Multi-command logical
+// operations should therefore be Lua-atomic wherever their consistency matters.
 export async function cmd(...args: (string | number)[]): Promise<any> {
     if (!queueEnabled()) throw new Error('queue not configured');
     let last: any;
+    let endpointIndex = selectUpstashEndpoint();
+    let failovers = 0;
     for (let attempt = 0; attempt < 3; attempt++) {
         try {
             try {
-                return await commandOnce(args, 'post');
+                return await commandOnce(UPSTASH_ENDPOINTS[endpointIndex], args, 'post');
             } catch (e: any) {
                 if (![404, 405, 414].includes(Number(e?.status))) throw e;
-                return await commandOnce(args, 'get');
+                return await commandOnce(UPSTASH_ENDPOINTS[endpointIndex], args, 'get');
             }
         } catch (e: any) {
             last = e;
+            const reason = failoverReason(e);
+            if (reason && UPSTASH_ENDPOINTS.length > 1 && failovers < UPSTASH_ENDPOINTS.length - 1) {
+                noteEndpointFailure(endpointIndex, reason);
+                const next = selectUpstashEndpoint();
+                if (next !== endpointIndex) {
+                    endpointIndex = next;
+                    failovers++;
+                    attempt = -1;
+                    continue;
+                }
+            }
             const status = Number(e?.status ?? 0);
             const retriable = !status || status >= 500 || /ECONNRESET|ETIMEDOUT|fetch failed|socket/i.test(String(e?.message ?? ''));
             if (!retriable || attempt === 2) throw e;
@@ -200,36 +341,80 @@ export function publicJobView(j: Record<string, any>): Record<string, any> {
     return { ...safe, error: publicErrorMessage(safe.error), worker: worker ? String(worker).slice(0, 12) : undefined };
 }
 
+const ENQUEUE_LUA = `
+local jobkey = KEYS[1]
+local queue = KEYS[2]
+local id = ARGV[1]
+local ttl = tonumber(ARGV[2]) or 86400
+for i = 3, #ARGV, 2 do
+  redis.call('HSET', jobkey, ARGV[i], ARGV[i + 1])
+end
+redis.call('LPUSH', queue, id)
+redis.call('HINCRBY', 'stats:jobs', 'enqueued', 1)
+redis.call('EXPIRE', jobkey, ttl)
+return 1
+`;
+
 export async function enqueueJob(id: string, payload: string | object, source: string, kind: 'track' | 'zip' = 'track'): Promise<string> {
     const queue = queueFor(source);
     const rawPayload = typeof payload === 'string' ? payload : JSON.stringify(payload);
-    await cmd(
-        'HSET', `job:${id}`,
-        'state', 'queued',
-        'stage', 'queued',
-        'kind', kind,
-        'source', source,
-        'queue', queue,
-        'payload', encodeField('payload', rawPayload),
-        'createdAt', Date.now(),
-        'at', Date.now(),
-        'attempt', 0,
-        'received', 0,
-        'sent', 0
-    );
-    await cmd('LPUSH', queue, id);
-    await cmd('HINCRBY', 'stats:jobs', 'enqueued', 1).catch(() => {});
-    await cmd('EXPIRE', `job:${id}`, 24 * 3600).catch(() => {});
+    // Enqueue is one atomic script. Besides eliminating the old HSET-then-LPUSH
+    // crash window, this makes endpoint failover safe: a quota rejection means
+    // no half-created job exists in the exhausted Redis account.
+    const flat = flattenFields({
+        state: 'queued',
+        stage: 'queued',
+        kind,
+        source,
+        queue,
+        payload: rawPayload,
+        createdAt: Date.now(),
+        at: Date.now(),
+        attempt: 0,
+        received: 0,
+        sent: 0
+    });
+    await cmd('EVAL', ENQUEUE_LUA, 2, `job:${id}`, queue, id, 24 * 3600, ...flat);
     return queue;
 }
 
 const CLAIM_LUA = `
-local q = KEYS[1]
-local inflight = KEYS[2]
+local inflight = KEYS[#KEYS]
 local worker = ARGV[1]
 local now = tonumber(ARGV[2])
 local lease = tonumber(ARGV[3])
-local id = redis.call('RPOP', q)
+-- Per-capability caps: ARGV[3 + qi] is the inflight cap for KEYS[qi]. Counting
+-- the small inflight set once per claim is far cheaper than starving a whole
+-- platform lane behind serialized jobs (apple/spotify) or over-admitting them.
+local counts = {}
+local members = redis.call('ZRANGE', inflight, 0, -1)
+for _, mid in ipairs(members) do
+  local mq = redis.call('HGET', 'job:' .. mid, 'queue') or ''
+  counts[mq] = (counts[mq] or 0) + 1
+end
+-- Capability queues exist only so specialized workers can subscribe to subsets.
+-- A worker with multiple capabilities must not priority-starve one platform:
+-- choose the oldest queued head across all of its queues in this same atomic
+-- claim operation, skipping lanes already at their cap.
+local bestq = nil
+local bestid = nil
+local bestcreated = nil
+for qi = 1, #KEYS - 1 do
+  local q = KEYS[qi]
+  local cap = tonumber(ARGV[3 + qi]) or 3
+  local heads = redis.call('LRANGE', q, -1, -1)
+  local head = heads[1]
+  if head and (counts[q] or 0) < cap then
+    local created = tonumber(redis.call('HGET', 'job:' .. head, 'createdAt') or '0') or 0
+    if (not bestcreated) or created < bestcreated or (created == bestcreated and tostring(head) < tostring(bestid)) then
+      bestq = q
+      bestid = head
+      bestcreated = created
+    end
+  end
+end
+if not bestid then return nil end
+local id = redis.call('RPOP', bestq)
 if not id then return nil end
 local key = 'job:' .. id
 if redis.call('EXISTS', key) == 0 then
@@ -359,43 +544,42 @@ export async function recoverDelayedJobs(limit = 50): Promise<number> {
     return Number((await evalScript(RECOVER_DELAYED_LUA, [DELAYED], [Date.now(), limit]).catch(() => 0)) ?? 0);
 }
 
-// Poll queues in priority order. Returns the decrypted payload plus claim metadata.
+// Claim the oldest eligible job across the worker's capability queues. Returns
+// the decrypted payload plus claim metadata.
 export type JobClaim = { id: string; payload: any; kind: string; attempt: number; queue: string; token: string };
 
 export async function dequeueJob(queues: string[], workerId: string, leaseMs = LEASE_MS): Promise<JobClaim | null> {
-    if (!queueEnabled()) return null;
+    if (!queueEnabled() || !queues.length) return null;
     await recoverDelayedJobs().catch(() => 0);
-    for (const q of queues) {
-        await recoverStaleJobs(q, 10).catch(() => 0);
-        // a skipped id can sit ahead of valid work after a previous crash — keep
-        // popping until the queue is empty or a real claim is made
-        for (let spins = 0; spins < 10; spins++) {
-            const res = await evalScript(CLAIM_LUA, [q, INFLIGHT], [workerId, Date.now(), leaseMs]);
-            if (!res) break;
-            const [id, status, token] = res as [string, string, string?];
-            if (status !== 'claimed') continue;
-            const j = await jobGet(id);
-            if (!j?.payload) {
-                await jobDone(id, false, { error: 'claimed job payload missing' }, token);
-                continue;
-            }
-            let payload = j.payload;
-            if (typeof payload === 'string' && payload.startsWith('<undecodable:')) {
-                await jobDone(id, false, {
-                    error: 'deployment configuration error: the web service and worker are using different JOB_PAYLOAD_ENCRYPTION_KEY values. Remove service-level overrides or copy the exact shared key to both services, redeploy them, and retry with a new download.'
-                }, token);
-                continue;
-            }
-            if (typeof payload === 'string') {
-                try {
-                    payload = JSON.parse(payload);
-                } catch {
-                    await jobDone(id, false, { error: 'job payload is not valid JSON' }, token);
-                    continue;
-                }
-            }
-            return { id, payload, kind: String(j.kind ?? 'track'), attempt: Number(j.attempt ?? 1), queue: q, token: String(token ?? '') };
+    for (const q of queues) await recoverStaleJobs(q, 10).catch(() => 0);
+    // A skipped/missing id can sit ahead of valid work after a previous crash —
+    // keep popping until the queues are empty or a real claim is made.
+    for (let spins = 0; spins < 20; spins++) {
+        const res = await evalScript(CLAIM_LUA, [...queues, INFLIGHT], [workerId, Date.now(), leaseMs, ...queues.map((q) => inflightCapFor(q))]);
+        if (!res) break;
+        const [id, status, token] = res as [string, string, string?];
+        if (status !== 'claimed') continue;
+        const j = await jobGet(id);
+        if (!j?.payload) {
+            await jobDone(id, false, { error: 'claimed job payload missing' }, token);
+            continue;
         }
+        let payload = j.payload;
+        if (typeof payload === 'string' && payload.startsWith('<undecodable:')) {
+            await jobDone(id, false, {
+                error: 'deployment configuration error: the web service and worker are using different JOB_PAYLOAD_ENCRYPTION_KEY values. Remove service-level overrides or copy the exact shared key to both services, redeploy them, and retry with a new download.'
+            }, token);
+            continue;
+        }
+        if (typeof payload === 'string') {
+            try {
+                payload = JSON.parse(payload);
+            } catch {
+                await jobDone(id, false, { error: 'job payload is not valid JSON' }, token);
+                continue;
+            }
+        }
+        return { id, payload, kind: String(j.kind ?? 'track'), attempt: Number(j.attempt ?? 1), queue: String(j.queue ?? queues[0]), token: String(token ?? '') };
     }
     return null;
 }
@@ -557,6 +741,65 @@ export async function retryJob(id: string, error: string, delayMs = 0, token?: s
     await cmd('HINCRBY', 'stats:jobs', 'retried', 1).catch(() => {});
 }
 
+const CAPACITY_DEFER_LUA = `
+local inflight = KEYS[1]
+local delayed = KEYS[2]
+local id = ARGV[1]
+local token = ARGV[2]
+local err = ARGV[3]
+local now = tonumber(ARGV[4])
+local notbefore = tonumber(ARGV[5])
+local maxDefers = tonumber(ARGV[6])
+local key = 'job:' .. id
+if redis.call('HGET', key, 'claimToken') ~= token then return 0 end
+local defers = redis.call('HINCRBY', key, 'capacityDefers', 1)
+if defers > maxDefers then
+  redis.call('HSET', key,
+    'state', 'error', 'stage', 'error', 'error', err, 'errorKind', 'capacity',
+    'finishedAt', now, 'leaseUntil', 0, 'worker', '', 'at', now
+  )
+  redis.call('ZREM', inflight, id)
+  redis.call('HINCRBY', 'stats:jobs', 'failed', 1)
+  redis.call('EXPIRE', key, 86400)
+  return -1
+end
+local attempt = tonumber(redis.call('HGET', key, 'attempt') or '0') or 0
+if attempt > 0 then redis.call('HINCRBY', key, 'attempt', -1) end
+redis.call('HSET', key,
+  'state', 'queued', 'stage', 'queued', 'error', err,
+  'retryNotBefore', notbefore, 'leaseUntil', 0, 'worker', '',
+  'capacityDeferredAt', now, 'at', now
+)
+redis.call('ZREM', inflight, id)
+redis.call('ZREM', delayed, id)
+redis.call('ZADD', delayed, notbefore, id)
+redis.call('HINCRBY', 'stats:jobs', 'capacityDeferred', 1)
+return defers
+`;
+
+export type CapacityDeferResult = 'deferred' | 'terminal' | 'lost';
+
+/** Requeue a job whose platform accounts are all leased/cooling down without
+ * consuming its provider-failure retry budget. A capacity wait is scheduling
+ * backpressure, not a download attempt failure. The defer count is still
+ * bounded so a misconfigured pool cannot loop a job forever. */
+export async function deferJobForCapacity(
+    id: string,
+    error: string,
+    delayMs: number,
+    token: string,
+    maxDefers = Math.max(1, Number(process.env.ACCOUNT_CAPACITY_MAX_DEFERS ?? 80) || 80)
+): Promise<CapacityDeferResult> {
+    const now = Date.now();
+    const wrote = Number(await evalScript(
+        CAPACITY_DEFER_LUA,
+        [INFLIGHT, DELAYED],
+        [id, token, encodeField('error', error), now, now + delayMs, maxDefers]
+    ));
+    if (wrote === 0) return 'lost';
+    return wrote === -1 ? 'terminal' : 'deferred';
+}
+
 const QUEUE_POSITION_LUA = `
 local q = KEYS[1]
 local id = ARGV[1]
@@ -579,7 +822,28 @@ export async function queueDepths(): Promise<Record<string, number>> {
         cmd('LLEN', QUEUE_APPLE).catch(() => 0),
         cmd('ZCARD', INFLIGHT).catch(() => 0)
     ]);
-    return { generic: Number(generic ?? 0), apple: Number(apple ?? 0), inflight: Number(inflight ?? 0) };
+    return {
+        generic: Number(generic ?? 0),
+        apple: Number(apple ?? 0),
+        inflight: Number(inflight ?? 0),
+        active: Number(inflight ?? 0),
+        waiting: Number(generic ?? 0) + Number(apple ?? 0),
+        capacity: totalInflightCapacity()
+    };
+}
+
+let capacityCache: { at: number; value: { active: number; waiting: number; capacity: number; highPressure: boolean } } | null = null;
+export async function queueCapacitySnapshot(): Promise<{ active: number; waiting: number; capacity: number; highPressure: boolean }> {
+    // Status polling is frequent; the cap only needs sub-second freshness, not
+    // three extra Redis round-trips per browser poll.
+    if (capacityCache && Date.now() - capacityCache.at < 750) return capacityCache.value;
+    const d = await queueDepths();
+    const active = Number(d.inflight ?? 0);
+    const waiting = Number(d.generic ?? 0) + Number(d.apple ?? 0);
+    const cap = totalInflightCapacity();
+    const value = { active, waiting, capacity: cap, highPressure: active >= cap };
+    capacityCache = { at: Date.now(), value };
+    return value;
 }
 
 export async function jobCounters(): Promise<Record<string, number>> {

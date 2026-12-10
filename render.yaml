@@ -7,6 +7,10 @@ envVarGroups:
         sync: false
       - key: UPSTASH_REDIS_TOKEN
         sync: false
+      - key: UPSTASH_REDIS_URL_2
+        sync: false
+      - key: UPSTASH_REDIS_TOKEN_2
+        sync: false
       - key: R2_ENDPOINT
         sync: false
       - key: R2_BUCKET
@@ -43,9 +47,31 @@ envVarGroups:
       # value in the env group, so web and worker always decrypt the same jobs.
       - key: JOB_PAYLOAD_ENCRYPTION_KEY
         generateValue: true
+      # Fleet machine-to-machine secret for standalone workers/decryptors.
+      # Render generates a strong random value here; copy this exact generated
+      # value into any separately deployed worker/decryptor service.
+      - key: FLEET_SHARED_KEY
+        generateValue: true
       - key: WORKER_PUBLIC_URL
         value: https://max-tune-worker.onrender.com
       - key: METRICS_TOKEN
+        sync: false
+      # Optional account-offer notification mail. Leave blank to store offers
+      # privately without sending email. Gmail requires an app password or a
+      # proper SMTP relay — never use the mailbox owner's normal password.
+      - key: SMTP_HOST
+        sync: false
+      - key: SMTP_PORT
+        sync: false
+      - key: SMTP_SECURE
+        sync: false
+      - key: SMTP_USER
+        sync: false
+      - key: SMTP_PASS
+        sync: false
+      - key: DONATION_NOTIFY_TO
+        sync: false
+      - key: DONATION_NOTIFY_FROM
         sync: false
       - key: ADMIN_PASSWORD
         sync: false
@@ -55,7 +81,7 @@ services:
     name: max-tune
     runtime: node
     plan: free
-    buildCommand: npm ci && npm run build
+    buildCommand: npm ci && npm run build && npm prune --omit=dev
     startCommand: npx next start -p $PORT
     healthCheckPath: /api/health
     envVars:
@@ -69,7 +95,7 @@ services:
     name: max-tune-worker
     runtime: node
     plan: free
-    buildCommand: npm ci && npm run build:worker && bash tools/provision-worker.sh
+    buildCommand: npm ci && npm run build:worker && bash tools/provision-worker.sh && npm prune --omit=dev
     startCommand: node worker.mjs
     healthCheckPath: /ready
     envVars:
@@ -79,6 +105,8 @@ services:
       - key: WORKER_CAPS
         value: generic,apple
       - key: WORKER_CONCURRENCY
+        value: "3"
+      - key: GLOBAL_MAX_INFLIGHT
         value: "3"
       - key: JOB_MAX_ATTEMPTS
         value: "3"

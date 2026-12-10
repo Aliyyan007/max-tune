@@ -62,3 +62,11 @@ worker.mjs
 
 # reference implementation sources (853MB, not part of this app)
 Reference Code/
+
+# separately deployed fleet components — intentionally not part of the main app repo
+/apple-decryptor/
+/worker-standalone/
+
+# local Python/virtual environments and transient job artifacts
+/.venv-worker/
+/.tmp-*

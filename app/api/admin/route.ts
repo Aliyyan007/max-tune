@@ -6,6 +6,7 @@ import { clientIp, rateLimit, rateLimitReset } from '@/lib/rate-limit';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { deleteUserReport, listUserReports, updateUserReportStatus } from '@/lib/reports';
 
 export const runtime = 'nodejs';
 
@@ -40,9 +41,59 @@ export async function POST(request: NextRequest) {
         const { action, platform, token, label, disabled, key, value } = body ?? {};
         let data: any;
         switch (action) {
-            case 'stats':
-                data = { stats: admin.stats(jobStats()), tokens: admin.list() };
+            case 'stats': {
+                const [{ accountSchedulerSnapshot }, { wrapperFleetSnapshot }, queue] = await Promise.all([
+                    import('@/lib/account-scheduler'),
+                    import('@/lib/apple-wrapper-registry'),
+                    import('@/lib/queue')
+                ]);
+                const rawWorkers = queue.queueEnabled() ? await queue.cmd('HGETALL', 'workers').catch(() => []) : [];
+                const workers: any[] = [];
+                if (Array.isArray(rawWorkers)) {
+                    for (let i = 0; i + 1 < rawWorkers.length; i += 2) {
+                        try {
+                            const w = JSON.parse(String(rawWorkers[i + 1]));
+                            workers.push({
+                                id: String(w.id ?? rawWorkers[i]).slice(0, 80),
+                                host: w.host,
+                                pid: w.pid,
+                                caps: Array.isArray(w.caps) ? w.caps : [],
+                                active: Number(w.active ?? 0) || 0,
+                                concurrency: Number(w.metrics?.concurrency ?? w.concurrency ?? 0) || undefined,
+                                publicUrl: w.publicUrl,
+                                metrics: w.metrics,
+                                at: Number(w.at ?? 0) || 0,
+                                stale: !w.at || Date.now() - Number(w.at) > 45_000
+                            });
+                        } catch {}
+                    }
+                }
+                const [accounts, wrappers, queueDepths, counters, reports] = await Promise.all([
+                    accountSchedulerSnapshot().catch(() => []),
+                    wrapperFleetSnapshot().catch(() => []),
+                    queue.queueDepths().catch(() => ({})),
+                    queue.jobCounters().catch(() => ({})),
+                    listUserReports(80).catch(() => [])
+                ]);
+                data = {
+                    stats: admin.stats(jobStats()),
+                    tokens: admin.list(),
+                    reports,
+                    reportCounts: {
+                        open: reports.filter((report) => report.status === 'open').length,
+                        resolved: reports.filter((report) => report.status === 'resolved').length
+                    },
+                    fleet: {
+                        generatedAt: Date.now(),
+                        workers,
+                        wrappers,
+                        queue: queueDepths,
+                        counters,
+                        accounts
+                    }
+                };
                 break;
+            }
             case 'list':
                 data = { tokens: admin.list() };
                 break;
@@ -93,6 +144,23 @@ export async function POST(request: NextRequest) {
                     websiteCookies: true,
                     mobileLicenseMaterial: !!(parsed.adp_token && parsed.device_private_key_pem)
                 };
+                break;
+            }
+            case 'report-status': {
+                const id = String(body?.id ?? '');
+                const status = String(body?.status ?? '');
+                if (!id || !['open', 'resolved'].includes(status)) throw new Error('report id + valid status required');
+                const report = await updateUserReportStatus(id, status as 'open' | 'resolved');
+                if (!report) throw new Error('report not found');
+                data = { report };
+                break;
+            }
+            case 'report-delete': {
+                const id = String(body?.id ?? '');
+                if (!id) throw new Error('report id required');
+                const deleted = await deleteUserReport(id);
+                if (!deleted) throw new Error('report not found');
+                data = { deleted: true, id };
                 break;
             }
             default:

@@ -4,7 +4,7 @@
 //
 //   WORKER_CAPS=generic          poll only the generic queue
 //   WORKER_CAPS=generic,apple    also poll apple (needs APPLE_WRAPPER_URL reachable)
-//   WORKER_CONCURRENCY=1         jobs per worker process (scale workers horizontally)
+//   WORKER_CONCURRENCY=3         jobs per worker process; Redis still enforces the global cap
 //
 // Bundled to worker.mjs via `npm run build:worker` — no runtime dependency on next.
 import http from 'http';
@@ -14,15 +14,17 @@ import fs from 'fs';
 import { pipeline } from 'stream';
 import axios from 'axios';
 import {
-    dequeueJob, jobDone, jobGet, jobSet, queueEnabled, touchInflight, retryJob,
-    cancelRequested, QUEUE_APPLE, QUEUE_GENERIC, queueDepths, jobCounters, cmd, LEASE_MS, publicErrorMessage
+    dequeueJob, jobDone, jobGet, jobSet, queueEnabled, touchInflight, retryJob, deferJobForCapacity,
+    cancelRequested, QUEUE_APPLE, QUEUE_GENERIC, queueDepths, jobCounters, cmd, LEASE_MS, publicErrorMessage, upstashPoolStatus
 } from '../lib/queue';
-import { cacheEnabled, cachePutFile, presignGet, cacheKeyFor, previewCacheKeyFor, objectKey, zipCacheKeyFor, previewZipCacheKeyFor } from '../lib/download-cache';
+import { cacheEnabled, cachePutFile, presignGet, cacheKeyFor, objectKey, zipCacheKeyFor, previewZipCacheKeyFor } from '../lib/download-cache';
 import { stageToFile, probeFileDuration, classifyDlError, pipelineSlots, artifactFilename, setProgress, type DownloadSpec } from '../lib/server-download';
 import { produceAlbumZipFile, type AlbumZipSpec } from '../lib/album-zip-produce';
 import { hydrateSessionsFromRedis } from '../lib/platforms/native-tools';
 import { hydrateTokenPoolFromRedis, hydrateSettingsFromRedis } from '../lib/token-pool';
 import { liveDownloadsEnabled, validLiveToken } from '../lib/live-download';
+import { recordGlobalFromJob } from '../lib/recent-downloads-server';
+import { rmrfSafe } from '../lib/temp-cleanup';
 
 // NOTE: the bundle never imports lib/platforms/index (the module that sets
 // axios keep-alive) — without this every upstream call pays a fresh TCP+TLS.
@@ -32,7 +34,7 @@ axios.defaults.httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 64 })
 const CAPS = (process.env.WORKER_CAPS ?? 'generic').split(',').map((s) => s.trim()).filter(Boolean);
 const QUEUES = [...(CAPS.includes('apple') ? [QUEUE_APPLE] : []), ...(CAPS.includes('generic') ? [QUEUE_GENERIC] : [])];
 const POLL_MS = Number(process.env.WORKER_POLL_MS ?? 500);
-const CONCURRENCY = Math.max(1, Number(process.env.WORKER_CONCURRENCY ?? 1));
+const CONCURRENCY = Math.max(1, Number(process.env.WORKER_CONCURRENCY ?? 3) || 3);
 const MAX_ATTEMPTS = Math.max(1, Number(process.env.JOB_MAX_ATTEMPTS ?? 3));
 const INLINE_RESULT_MAX = 8 * 1024 * 1024;
 const WORKER_ID = `${os.hostname()}-${process.pid}-${Math.random().toString(16).slice(2, 8)}`;
@@ -45,6 +47,7 @@ const metrics = {
     completed: 0,
     failed: 0,
     retried: 0,
+    capacityDeferred: 0,
     cancelled: 0,
     bytesProduced: 0,
     lastError: '',
@@ -53,12 +56,12 @@ const metrics = {
 
 // Terminal-state writes must survive transient Redis blips — otherwise a job
 // remains leased as processing and users see a false "stuck" download.
-async function finishJob(id: string, ok: boolean, patch: Record<string, any>, token: string, tries = 6): Promise<void> {
+async function finishJob(id: string, ok: boolean, patch: Record<string, any>, token: string, tries = 6): Promise<boolean> {
     let lastErr: any;
     for (let i = 0; i < tries; i++) {
         try {
             await jobDone(id, ok, patch, token);
-            return;
+            return true;
         } catch (e: any) {
             lastErr = e;
             if (/lease lost/i.test(String(e?.message ?? e))) break;
@@ -66,6 +69,7 @@ async function finishJob(id: string, ok: boolean, patch: Record<string, any>, to
         }
     }
     console.error(`[worker] ${id.slice(0, 8)} terminal write failed: ${lastErr?.message ?? lastErr}`);
+    return false;
 }
 
 function retriableFailure(e: any): boolean {
@@ -102,6 +106,11 @@ type LiveSession = {
     expiresAt: number;
     activeStreams: number;
     uploadDone: boolean;
+    // Ephemeral sessions (preview artifacts) never upload anywhere — the
+    // staged file is the only copy. Their cleanup is purely TTL-driven and
+    // must be re-armed after every stream ends; a stream starting clears the
+    // pending timer, so without re-arming the session would leak forever.
+    ephemeral?: boolean;
     cleanupTimer?: NodeJS.Timeout;
 };
 const liveSessions = new Map<string, LiveSession>();
@@ -125,7 +134,7 @@ function clearLiveTimer(session: LiveSession) {
 function destroyLiveSession(session: LiveSession) {
     if (liveSessions.get(session.id) === session) liveSessions.delete(session.id);
     clearLiveTimer(session);
-    fs.rmSync(session.dir, { recursive: true, force: true });
+    rmrfSafe(session.dir);
 }
 
 function scheduleLiveCleanup(session: LiveSession, delay = LIVE_IDLE_CLEANUP_MS) {
@@ -158,11 +167,18 @@ function finishLiveArtifact(session: LiveSession) {
 function releaseLiveStream(session: LiveSession) {
     session.activeStreams = Math.max(0, session.activeStreams - 1);
     if (session.uploadDone || Date.now() >= session.expiresAt) scheduleLiveCleanup(session, 1000);
+    else if (session.ephemeral) {
+        // No upload completion will ever re-schedule cleanup for a preview
+        // session, and starting this stream cleared the TTL timer — re-arm it
+        // so the artifact still dies at session expiry even after serving
+        // earlier Range requests.
+        scheduleLiveCleanup(session, Math.max(1_000, session.expiresAt - Date.now() + 5_000));
+    }
 }
 
 const LIVE_MIME: Record<string, string> = {
     flac: 'audio/flac', mp3: 'audio/mpeg', m4a: 'audio/mp4', mp4: 'audio/mp4',
-    webm: 'audio/webm', opus: 'audio/webm', ogg: 'audio/ogg', wav: 'audio/wav'
+    webm: 'audio/webm', opus: 'audio/ogg', ogg: 'audio/ogg', wav: 'audio/wav'
 };
 
 function liveCorsHeaders(): Record<string, string> {
@@ -298,9 +314,18 @@ async function uploadArtifact(args: {
         const key = objectKey(args.cacheKey, args.ext);
         setProgress(args.id, { stage: 'uploading', label: 'Uploading artifact', sent: 0, total: size });
         let maxUploaded = 0;
+        let verifying = false;
         const uploaded = await cachePutFile(key, args.file, size, (bytes, total) => {
             maxUploaded = Math.max(maxUploaded, bytes);
-            setProgress(args.id, { stage: 'uploading', sent: maxUploaded, total });
+            // The disk-side counter reaches 100% before R2 has acknowledged the
+            // object — after that point the remaining work is verification +
+            // cache accounting, not upload. Say so instead of looking frozen.
+            if (maxUploaded >= total && !verifying) {
+                verifying = true;
+                setProgress(args.id, { stage: 'uploading', label: 'Verifying artifact', sent: total, total });
+            } else if (!verifying) {
+                setProgress(args.id, { stage: 'uploading', sent: maxUploaded, total });
+            }
         });
         return {
             sent: size,
@@ -335,8 +360,70 @@ async function uploadArtifact(args: {
     };
 }
 
+// Ephemeral preview completion. Preview artifacts are deliberately NEVER
+// written to the R2 cache nor registered in `cache:index`:
+//   - a preview is a per-request degraded artifact (entitlement/transient
+//     fallback), so reuse is wrong by design — and the old per-job key shape
+//     (`…/preview/job-<id>.<ext>`) could never even be a cache hit for another
+//     job, making those objects pure waste that polluted the durable artifact
+//     store and the LRU byte accounting;
+//   - delivery does not depend on the cache write: the waiting browser
+//     receives the file through the live worker lane (the staged file, kept
+//     for the session TTL), exactly the handoff it would have used anyway.
+// After the live session expires the artifact is simply gone — repeat
+// downloads re-produce (dedupe never captures terminal preview jobs).
+// When no live lane exists in this deployment, small previews fall back to
+// the same inline Redis delivery non-R2 artifacts already use.
+async function previewArtifactResult(args: {
+    id: string;
+    file: string;
+    ext: string;
+    filename: string;
+    liveSession: LiveSession | null;
+    extra?: Record<string, any>;
+}): Promise<Record<string, any>> {
+    const size = fs.statSync(args.file).size;
+    if (!size) throw new Error('produced artifact is empty');
+    if (args.liveSession) {
+        // Primary path: the live lane IS the artifact store for a preview.
+        // `liveReady` must survive job completion (the completion patch below
+        // carries it through) so late handoffs — resumer re-entry, the
+        // done-race where production finished before the browser's next poll —
+        // can still redirect onto the worker lane within the session TTL.
+        return {
+            sent: size,
+            total: size,
+            resultExt: args.ext,
+            resultName: args.filename,
+            liveReady: '1',
+            liveExpiresAt: args.liveSession.expiresAt,
+            resultJson: { size, ephemeral: true, ...args.extra }
+        };
+    }
+    // No live lane in this deployment: the only non-R2 channel left is the
+    // broker itself. Bounded-small previews fit the existing inline delivery
+    // contract; anything larger is a configuration the operator must fix —
+    // silently reintroducing the R2 write is NOT an acceptable fallback.
+    if (process.env.NODE_ENV === 'production' && process.env.ALLOW_INLINE_RESULTS !== '1') {
+        throw new Error('ephemeral preview delivery needs the live download lane (WORKER_PUBLIC_URL) or ALLOW_INLINE_RESULTS=1 — previews are never written to the R2 cache');
+    }
+    if (size > INLINE_RESULT_MAX) {
+        throw new Error('preview artifact exceeds the inline delivery cap — enable the live download lane (WORKER_PUBLIC_URL) for ephemeral preview delivery');
+    }
+    const buf = fs.readFileSync(args.file);
+    return {
+        sent: size,
+        total: size,
+        resultB64: buf.toString('base64'),
+        resultExt: args.ext,
+        resultName: args.filename,
+        resultJson: { size, inline: true, ephemeral: true, ...args.extra }
+    };
+}
+
 async function processTrack(id: string, spec: DownloadSpec, signal: AbortSignal): Promise<Record<string, any>> {
     validateTrackSpec(spec);
+    spec.jobId = id;
     await jobSet(id, { stage: 'resolving', label: `${spec.title} — ${spec.artist}` }).catch(() => {});
     const release = await pipelineSlots.acquire();
     let staged: Awaited<ReturnType<typeof stageToFile>> | null = null;
@@ -363,35 +450,61 @@ async function processTrack(id: string, spec: DownloadSpec, signal: AbortSignal)
         const filename = artifactFilename(spec.filename, staged.ext, staged.isPreview);
         if (liveDownloadsEnabled()) {
             liveSession = registerLiveSession({ id, file: staged.file, dir: staged.dir, ext: staged.ext, filename, size: staged.size });
+            liveSession.ephemeral = !!staged.isPreview;
             await jobSet(id, { liveReady: '1', liveExpiresAt: liveSession.expiresAt }).catch(() => {});
         }
         try {
+            if (staged.isPreview) {
+                return await previewArtifactResult({
+                    id,
+                    file: staged.file,
+                    ext: staged.ext,
+                    filename,
+                    liveSession,
+                    extra: {
+                        kind: 'track',
+                        source: spec.source,
+                        trackId: spec.id,
+                        servedBy: staged.servedBy,
+                        isPreview: true,
+                        previewDuration: Math.round(gotDuration * 10) / 10
+                    }
+                });
+            }
             return await uploadArtifact({
                 id,
                 file: staged.file,
                 ext: staged.ext,
                 filename,
-                // Preview artifacts are deliverable but deliberately non-reusable:
-                // keying them by job id prevents a free-tier artifact from becoming
-                // a stale cache hit after the account later gains entitlement.
-                cacheKey: staged.isPreview ? `${previewCacheKeyFor(spec)}/job-${id}` : cacheKeyFor(spec),
+                cacheKey: cacheKeyFor(spec),
                 extra: {
                     kind: 'track',
                     source: spec.source,
                     trackId: spec.id,
                     servedBy: staged.servedBy,
-                    isPreview: !!staged.isPreview,
-                    previewDuration: staged.isPreview ? Math.round(gotDuration * 10) / 10 : undefined
+                    isPreview: false
                 }
             });
         } finally {
-            if (liveSession) finishLiveArtifact(liveSession);
+            if (liveSession) {
+                if (staged.isPreview) {
+                    // Previews have no R2 publication to race: the staged file
+                    // is the ONLY copy of the artifact, so it must survive for
+                    // the whole live-session TTL rather than the short
+                    // post-upload grace full tracks use. Range-resume downloads
+                    // open several sequential connections, so the file must
+                    // also persist BETWEEN streams, not just during them.
+                    scheduleLiveCleanup(liveSession, Math.max(1_000, liveSession.expiresAt - Date.now() + 5_000));
+                } else {
+                    finishLiveArtifact(liveSession);
+                }
+            }
         }
     } finally {
         // A registered live session owns the staged directory until the direct
         // browser stream and/or grace period finishes. Non-live jobs keep the
         // original immediate cleanup behavior.
-        if (!liveSession) fs.rmSync(staged.dir, { recursive: true, force: true });
+        if (!liveSession) rmrfSafe(staged.dir);
     }
 }
 
@@ -409,7 +522,7 @@ async function processZip(id: string, spec: AlbumZipSpec, isCancelled: () => boo
             extra: { kind: 'zip', source: spec.source, albumId: spec.albumId, trackCount: produced.trackCount, failedCount: produced.failedCount, previewCount: produced.previewCount, containsPreviews: produced.previewCount > 0 }
         });
     } finally {
-        fs.rmSync(produced.dir, { recursive: true, force: true });
+        rmrfSafe(produced.dir);
     }
 }
 
@@ -444,28 +557,77 @@ async function processClaim(claim: NonNullable<Awaited<ReturnType<typeof dequeue
             ? await processZip(id, payload, () => sawCancel)
             : await processTrack(id, payload as DownloadSpec, ac.signal);
         if (sawCancel || ac.signal.aborted) throw new Error('cancelled');
-        await finishJob(id, true, { ...result, liveReady: '0' }, token);
+        // Spread order matters: ephemeral preview results carry liveReady: '1'
+        // deliberately (the worker lane is their only artifact store, so late
+        // handoffs must keep redirecting within the session TTL). Full-track
+        // and zip results never carry liveReady and get the historical '0' —
+        // the published R2 artifact takes over delivery for them.
+        const terminalWritten = await finishJob(id, true, { liveReady: '0', ...result }, token);
+        if (!terminalWritten) {
+            console.log(`[worker] ${short} terminal ownership lost — completion side effects skipped`);
+            return;
+        }
+        if (kind !== 'zip') {
+            // Global recent-downloads feed — recorded once per produced track at
+            // the authoritative completion point, covering live-handoff jobs the
+            // web redirect never sees. Fire-and-forget: a display list must never
+            // block or fail the job pipeline.
+            void (async () => {
+                try {
+                    const j = await jobGet(id);
+                    if (j) await recordGlobalFromJob(j);
+                } catch {}
+            })();
+        }
+        // Download-ready push doorbell. Fire-and-forget: web-push must never
+        // block or fail the job pipeline, and delivery is optional by design —
+        // the artifact is durable in R2 regardless.
+        void (async () => {
+            try {
+                const { notifyJobCompleted, pushEnabled } = await import('../lib/push-notify');
+                if (!pushEnabled()) return;
+                const trackName = [payload?.title, payload?.artist].filter(Boolean).join(' — ') || payload?.zipName || 'Your download';
+                await notifyJobCompleted(
+                    id,
+                    'Download ready',
+                    `${trackName} is ready — tap to download it.`
+                );
+            } catch {}
+        })();
         metrics.completed++;
         metrics.bytesProduced += Number(result.sent ?? 0);
         console.log(`[worker] ${short} done (${result.sent ?? 0}B)`);
     } catch (e: any) {
         const msg = String(e?.message ?? e).slice(0, 500);
         const cancelled = sawCancel || /cancelled/i.test(msg);
+        const errorKind = classifyDlError(e);
         if (cancelled) {
             metrics.cancelled++;
             await finishJob(id, false, { error: 'cancelled', errorKind: 'cancelled' }, token);
             console.log(`[worker] ${short} cancelled`);
+        } else if (errorKind === 'capacity') {
+            const delay = Math.max(1000, Number((e as any)?.retryAfterMs ?? 5000) || 5000);
+            const deferred = await deferJobForCapacity(id, msg, delay, token).catch(() => 'lost' as const);
+            if (deferred === 'deferred') {
+                metrics.capacityDeferred++;
+                console.log(`[worker] ${short} waiting for account/wrapper capacity in ${delay}ms`);
+            } else if (deferred === 'terminal') {
+                metrics.failed++;
+                metrics.lastError = publicErrorMessage(msg) ?? '';
+                console.log(`[worker] ${short} failed: waited too long for account/wrapper capacity`);
+            } else {
+                console.log(`[worker] ${short} lease lost while deferring for capacity`);
+            }
         } else if (attempt < MAX_ATTEMPTS && retriableFailure(e)) {
             metrics.retried++;
             const backoff = Math.min(30_000, 2000 * 2 ** Math.max(0, attempt - 1));
             await retryJob(id, msg, backoff, token).catch(async () => {
-                await finishJob(id, false, { error: msg, errorKind: classifyDlError(e) }, token);
+                await finishJob(id, false, { error: msg, errorKind }, token);
             });
             console.log(`[worker] ${short} retrying in ${backoff}ms: ${msg.slice(0, 160)}`);
         } else {
             metrics.failed++;
             metrics.lastError = publicErrorMessage(msg) ?? '';
-            const errorKind = classifyDlError(e);
             await finishJob(id, false, { error: msg, errorKind }, token);
             console.log(`[worker] ${short} failed (${errorKind}): ${msg.slice(0, 200)}`);
         }
@@ -485,6 +647,11 @@ async function workerRegistryHeartbeat() {
         concurrency: CONCURRENCY,
         uptime: Math.floor(process.uptime()),
         metrics,
+        // The live-artifact fast lane serves bytes straight from the producing
+        // worker. Fleets have many workers, so each one advertises its own
+        // public base URL here and the web routes each job's handoff to the
+        // worker that actually holds the file.
+        publicUrl: (process.env.WORKER_SELF_URL ?? process.env.WORKER_PUBLIC_URL ?? '').trim().replace(/\/+$/, '') || undefined,
         at: Date.now()
     })).catch(() => {});
 }
@@ -509,7 +676,7 @@ const server = http.createServer(async (req, res) => {
         if (url.pathname === '/ready') {
             const ok = queueEnabled() && QUEUES.length > 0 && !stopping;
             res.writeHead(ok ? 200 : 503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-            res.end(JSON.stringify({ ok, queueEnabled: queueEnabled(), queues: QUEUES, cache: cacheEnabled() ? 'r2' : 'inline-dev' }));
+            res.end(JSON.stringify({ ok, queueEnabled: queueEnabled(), queues: QUEUES, redisPool: upstashPoolStatus(), cache: cacheEnabled() ? 'r2' : 'inline-dev' }));
             return;
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
@@ -522,7 +689,7 @@ const server = http.createServer(async (req, res) => {
 
 async function main() {
     if (!queueEnabled()) {
-        console.error('UPSTASH_REDIS_URL/UPSTASH_REDIS_TOKEN not set — worker cannot start');
+        console.error('UPSTASH_REDIS_URL/UPSTASH_REDIS_TOKEN (or a standby/indexed Upstash pool) not set — worker cannot start');
         process.exit(1);
     }
     if (!QUEUES.length) {

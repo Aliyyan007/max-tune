@@ -34,10 +34,6 @@ const nextConfig: NextConfig = {
                         value: 'same-origin'
                     },
                     {
-                        key: 'Cross-Origin-Embedder-Policy',
-                        value: 'require-corp'
-                    },
-                    {
                         key: 'X-Frame-Options',
                         value: 'DENY'
                     },

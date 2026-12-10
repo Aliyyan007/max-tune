@@ -9,8 +9,9 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { adapters } from './platforms';
-import { stageToFile, specFromTrack, normalizeArtUrl, setProgress, pipelineSlots, fetchArtworkBuf, probeFileDuration } from './server-download';
+import { stageToFile, specFromTrack, normalizeArtUrl, setProgress, pipelineSlots, fetchArtworkBuf, probeFileDuration, processArtworkBuf } from './server-download';
 import type { PlatformSource, ServiceTokens } from './platforms/types';
+import { rmrfSafe } from './temp-cleanup';
 
 export interface AlbumZipSpec {
     albumId: string;
@@ -23,6 +24,8 @@ export interface AlbumZipSpec {
     country?: string;
     zipName: string;
     trackNamePattern?: string;
+    albumArtSize?: number;
+    albumArtQuality?: number;
 }
 
 export interface ProducedZip {
@@ -83,8 +86,19 @@ class ZipFileWriter {
         await this.addChunks(name, [data]);
     }
 
-    async addFile(name: string, sourceFile: string): Promise<void> {
-        await this.addChunks(name, fs.createReadStream(sourceFile, { highWaterMark: 1 << 20 }) as AsyncIterable<Buffer>);
+    async addFile(name: string, sourceFile: string, shouldCancel?: () => boolean): Promise<void> {
+        const source = fs.createReadStream(sourceFile, { highWaterMark: 1 << 20 });
+        const cancelWatch = shouldCancel
+            ? setInterval(() => {
+                  if (shouldCancel()) source.destroy(new Error('cancelled'));
+              }, 250)
+            : null;
+        cancelWatch?.unref?.();
+        try {
+            await this.addChunks(name, source as AsyncIterable<Buffer>);
+        } finally {
+            if (cancelWatch) clearInterval(cancelWatch);
+        }
     }
 
     private async addChunks(name: string, chunks: AsyncIterable<Buffer> | Buffer[]): Promise<void> {
@@ -228,7 +242,7 @@ export async function produceAlbumZipFile(spec: AlbumZipSpec, jobId?: string, sh
         const artUrl = normalizeArtUrl(album.image?.large);
         if (artUrl && spec.applyMeta !== false) {
             try {
-                await writer.addBuffer('cover.jpg', await fetchArtworkBuf(artUrl));
+                await writer.addBuffer('cover.jpg', await processArtworkBuf(await fetchArtworkBuf(artUrl), spec));
                 entries++;
             } catch {}
         }
@@ -244,7 +258,9 @@ export async function produceAlbumZipFile(spec: AlbumZipSpec, jobId?: string, sh
                 tokens: spec.tokens as Record<string, string>,
                 country: spec.country,
                 trackNamePattern: spec.trackNamePattern,
-                duration: track.duration
+                duration: track.duration,
+                albumArtSize: spec.albumArtSize,
+                albumArtQuality: spec.albumArtQuality
             })
         }));
 
@@ -268,12 +284,17 @@ export async function produceAlbumZipFile(spec: AlbumZipSpec, jobId?: string, sh
                 label: `Track ${index + 1}/${tracks.length} — ${track.title}`,
                 received: index,
                 total: tracks.length,
+                unit: 'tracks',
                 sent: index
             });
             const num = String(index + 1).padStart(Math.max(String(tracks.length).length, 2), '0');
             const nextP = index + 1 < specs.length && !cancelled() ? tryProduce(specs[index + 1].tSpec) : null;
             const r = await pending!;
             pending = nextP;
+            if (cancelled()) {
+                if (r?.st) rmrfSafe(r.st.dir);
+                throw new Error('cancelled');
+            }
             if (r.e) {
                 failed.push(`${num} ${tSpec.filename} — ${r.e?.message ?? 'download failed'}`);
                 continue;
@@ -293,15 +314,15 @@ export async function produceAlbumZipFile(spec: AlbumZipSpec, jobId?: string, sh
                 // failure: the entry may already be partially written, so the
                 // artifact must be discarded rather than annotated and served.
                 const entryName = `${num} ${tSpec.filename}${r.st.isPreview && !/preview/i.test(tSpec.filename) ? ' (Preview)' : ''}.${r.st.ext}`;
-                await writer.addFile(clean(entryName), r.st.file);
+                await writer.addFile(clean(entryName), r.st.file, cancelled);
                 entries++;
                 if (r.st.isPreview) previewCount++;
             } finally {
-                fs.rmSync(r.st.dir, { recursive: true, force: true });
+                rmrfSafe(r.st.dir);
             }
             setProgress(jobId ?? '', { sent: index + 1, received: index + 1 });
         }
-        pending?.then((r) => r?.st && fs.rmSync(r.st.dir, { recursive: true, force: true })).catch(() => {});
+        pending?.then((r) => r?.st && rmrfSafe(r.st.dir)).catch(() => {});
 
         if (failed.length) {
             await writer.addBuffer(
@@ -316,14 +337,15 @@ export async function produceAlbumZipFile(spec: AlbumZipSpec, jobId?: string, sh
         writer.end();
         const size = fs.statSync(zipPath).size;
         validateZipStructure(zipPath, entries);
-        setProgress(jobId ?? '', { stage: 'processing', label: 'Archive verified', total: size });
+        setProgress(jobId ?? '', { stage: 'processing', label: 'Archive verified', total: size, unit: 'bytes' });
         clearInterval(cancelTimer);
         return { file: zipPath, dir, size, trackCount: tracks.length, failedCount: failed.length, previewCount };
     } catch (e) {
+        zipAbort.abort();
         clearInterval(cancelTimer);
         writer.abort();
-        pending?.then((r) => r?.st && fs.rmSync(r.st.dir, { recursive: true, force: true })).catch(() => {});
-        fs.rmSync(dir, { recursive: true, force: true });
+        pending?.then((r) => r?.st && rmrfSafe(r.st.dir)).catch(() => {});
+        rmrfSafe(dir);
         throw e;
     }
 }

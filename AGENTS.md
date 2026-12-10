@@ -1,8 +1,8 @@
-# Multi-platform Qobuz-DL — agent notes
+# Max Tune — agent notes
 
 ## What this is
 
-Qobuz-DL frontend extended to six music platforms behind one adapter layer:
+Max Tune is Aliyyan's substantial multi-platform evolution of the original Qobuz-DL frontend, extended to six music platforms behind one adapter layer:
 
 - **Platform adapters** — `lib/platforms/{deezer,tidal,spotify,apple,amazon}.ts`; Qobuz
   wraps the existing `lib/qobuz-dl-server.tsx` functions. All normalize provider
@@ -39,12 +39,35 @@ Qobuz-DL frontend extended to six music platforms behind one adapter layer:
   fall back only to the SAME provider's authorized preview asset and the artifact
   is visibly marked `(Preview)` with preview metadata. Pure region exhaustion is
   not preview-masked: it returns a clear region-limitation error.
+  **Previews are ephemeral**: they are NEVER written to the R2 cache nor the
+  `cache:index` (the old per-job `…/preview/job-<id>` objects could never even
+  be cache hits — pure pollution). The live worker lane IS the preview's only
+  artifact store (`previewArtifactResult` in worker/index.ts); after the session
+  TTL the artifact is gone and repeat downloads re-produce. Cache reads treat
+  any legacy preview object as a miss (`isPreviewObjectKey` in download-cache.ts).
+- **Decode-validation gate**: every file-producing output path (including
+  passthrough) runs a full ffmpeg decode scan (`validateProducedAudio` in
+  server-download.ts) before the artifact can publish or complete. Bitstream
+  damage — observed: transient wrapper/network fragment corruption producing a
+  full-length but statically broken ALAC that then cache-poisoned every
+  re-download — throws a retryable 'network'-class error so the queue
+  re-produces instead of serving poison. Inconclusive scans (ffmpeg can't run,
+  timeout) NEVER fail jobs; `DECODE_VALIDATE=0` is the escape hatch. The gate
+  cannot catch grammatically-valid-but-acoustically-wrong frames. Apple also
+  scans each amdl-produced ALAC candidate inside `downloadAppleNative` BEFORE
+  accepting that quality tier; persistent damage (observed on Indila — Love
+  Story) reproduces once, then falls to AAC as the best valid Apple rendition
+  instead of retrying poisoned ALAC forever. Explicit FLAC/WAV/ALAC recipes are
+  rejected when probe evidence shows the platform supplied lossy audio — never
+  package lossy audio in a cosmetic lossless container. `SOURCE` remains the
+  default and preserves the native bitstream/container.
 - **Spotify** downloads go through a persistent librespot daemon
   (`tools/spotify-native.py --daemon` + `SpotifyDaemon` in native-tools.ts) —
   session stays warm; per-track cost is just the CDN fetch. Serialized by
   design (one stream per session).
 - **Quality is always max** — internal tier `'27'`, mapped per provider
-  (Spotify→lossless, Amazon→Max, Apple→alac-hi, Tidal→HI_RES_LOSSLESS…). There is
+  (Spotify→VERY_HIGH/320kbps Ogg Vorbis through the current librespot path,
+  Amazon→Max, Apple→alac-hi, Tidal→HI_RES_LOSSLESS…). There is
   intentionally no user-facing quality setting; users pick **platform → codec**
   in Settings (`SOURCE` = keep the native format is the default).
 - **Admin panel** — invisible: double-click the tiny dot bottom-right →
@@ -72,6 +95,53 @@ Qobuz-DL frontend extended to six music platforms behind one adapter layer:
 - If `npm install` stalls on `ffmpeg-static`'s postinstall (GitHub download),
   run `npm install --ignore-scripts` then copy `ffmpeg.exe` from a sibling
   install, or just re-run `npm install` later.
+- Windows can transiently deny deletion of ffmpeg/stream temp directories after
+  an abort (`EPERM` on `stage-*`) because process/AV handles close slightly
+  later. Worker/abort/finally cleanup must use `rmrfSafe` from
+  `lib/temp-cleanup.ts`; a raw throwing `fs.rmSync` in those paths can kill the
+  worker and strand every queued download.
+
+## Global recent-downloads feed + radio player
+
+- **Server-side global registry** (`lib/recent-downloads-server.ts`): Redis list
+  `recent-downloads` in queue mode, `data/recent-downloads.json` otherwise. NOT
+  per-user, NOT clearable — whatever anyone downloads appears for every visitor.
+- **Recording is server-side only**, at two authoritative points sharing one
+  extraction helper `recordGlobalFromJob(j)`: (1) the worker completion hook in
+  `worker/index.ts` (covers live-handoff jobs the browser never re-requests),
+  (2) the artifact redirect in `app/api/download-file/route.ts` (covers
+  direct/non-queue mode). Dedupe is by `source:trackId` at read time; repeat
+  downloads bump the entry to the top. Entries carry `artifactKey` (the R2
+  object key) so playback URLs can be re-presigned long after job hashes expire.
+- **Public read API**: `GET /api/recent-downloads` (no-store). Client library
+  `lib/recent-downloads.ts` only fetches — there is intentionally no client
+  write/clear path anymore.
+- **Playback**: `GET /api/radio-stream?key=<source:trackId>` is the radio
+  resolver. A full MP3 artifact is streamed directly from R2 (zero web
+  bandwidth). Preview artifacts and browser-incompatible masters — notably
+  Apple ALAC-in-MP4 — are resolved again by recording match through
+  `RADIO_SOURCES` (default `deezer,tidal,qobuz`) in lazy priority order.
+  Matching/scoring is centralized in `lib/track-match.ts` (fresh-test title
+  noise is stripped); Deezer is proxied/decrypted as lightweight MP3, while
+  Tidal/Qobuz are redirected only after full-length entitlement/size checks.
+  The exact artifact remains the final fallback. This is playback-only:
+  download jobs remain strictly single-platform. Player is
+  `components/recent-player.tsx`, a hidden HTML5 `<audio>` engine that follows
+  the newest feed item, retries transient failures, and waits for a real user
+  gesture when autoplay is blocked. `components/player-volume.tsx` is the
+  compact always-visible header mute control persisted through
+  `lib/player-store.ts`: fine-pointer devices reveal the slider on
+  hover/focus like YouTube, while coarse-pointer devices reveal it on tap and
+  auto-hide it after 3s without interaction; iOS shows a device-volume hint
+  because software volume is unavailable there.
+- **Artwork**: recent-feed artwork is restricted to approved provider artwork
+  hosts and rendered through the validated image proxy. `GET
+  /api/recent-downloads` also repairs missing/broken artwork server-side via
+  `lib/recent-artwork-repair.ts` when same-platform metadata has usable art.
+- **Progress UX**: the bar completes at 100% the moment the finished artifact
+  is handed to the browser (`liveStarted` handoff in download-job.tsx) — the
+  cloud publish afterwards is invisible plumbing and must not reintroduce
+  upload wording or percent regression.
 
 ## Verification
 
@@ -79,7 +149,8 @@ Qobuz-DL frontend extended to six music platforms behind one adapter layer:
 npx tsc --noEmit && npx eslint .          # types + lint
 $env:TEMP="$PWD\.tmp"; $env:TMP="$PWD\.tmp"; npx next build   # prod build
 npx next start -p 3100                    # prod server
-$env:BASE="http://localhost:3100"; node tools/test-suite.mjs  # strict e2e suite
+$env:BASE="http://localhost:3100"; node tools/smoke-test.mjs   # credential-light smoke
+$env:BASE="http://localhost:3100"; node tools/test-suite.mjs  # strict e2e suite (needs provider credentials)
 ```
 
 The suite exercises search/album/artist/download (incl. ffprobe container +
@@ -113,28 +184,45 @@ embedded-art checks), admin auth, and the album-zip flow for every platform.
   encrypted input and decrypted output in memory; large hi-res jobs can OOM a
   512Mi worker before the quality ladder reaches ALAC/AAC fallback. Disk
   streaming is the intended production path.
+- Use the upstream amdl v0.1.4+ binaries in `bin/` (hashes in
+  `bin/checksums.txt`). v0.1.0-era binaries predate the FairPlay key-rotation
+  and bounded ALAC-repair fixes. Verify release assets against upstream
+  `checksums.txt` before replacing them.
+- The Apple ladder is metadata-aware: amp-api `audioTraits` decides whether a
+  hi-res probe, standard-lossless probe, or AAC-only path is even meaningful.
+  Traits do NOT prove bitstream health — decode validation remains mandatory.
+  If ALAC corruption is reproduced, the AAC fallback is warmed in parallel and
+  the corrupt rendition is remembered for 24h so repeat downloads skip directly
+  to the best valid Apple rendition.
 - Public wrapper federation is gRPC-only (`wm.wol.moe`) — no public lite-HTTP
   endpoints exist; multi-region means a second local wrapper + account.
 
-### Hosting wrapper-lite (self-hosting recipe)
+### Hosting wrapper-lite / standalone decryptors (current)
 
-The wrapper is just an HTTP service — it needs *one machine that stays on*. The
-workers call it remotely via `APPLE_WRAPPER_URL`; it doesn't have to run beside them.
+The upstream wrapper API itself is unauthenticated, so production decryptors
+must run behind the MaxTune sidecar in `apple-decryptor/register.mjs`. The
+sidecar is both an authenticated reverse proxy and the fleet registration
+heartbeat. `apple-decryptor/setup.sh` provisions a Debian/GCP e2-micro VM with:
 
-**GCP always-free e2-micro** (this deployment):
-- `e2-micro`, Debian 12/13, us-central1/us-west1/us-east1, 30GB standard disk → $0/mo
-- `sudo apt install qemu-system-x86` → build `wrapper-lite-qemu` from the repo's
-  `lite` branch (`g++ wrapper-lite-qemu.cpp -o wrapper-lite-qemu`), copy
-  `vmlinuz-lite-qemu`/`lite-initramfs.cpio.gz`/`data.img` beside it
-- `data.img` carries the Apple login — move it with `scp` to keep the session
-- systemd unit launches the wrapper on boot; QEMU runs TCG (no /dev/kvm on
-  free tiers) — boot ~60-90s, then serves `0.0.0.0:12340`
-- Expose via VPC firewall rule `tcp:12340` (restrict source ranges to your
-  worker's egress IPs — the wrapper API is unauthenticated)
+- raw wrapper bound only to `127.0.0.1:12341` inside the host;
+- public authenticated proxy on `tcp:12340`;
+- a self-signed TLS certificate whose SHA-256 fingerprint is registered through
+  the authenticated `/api/fleet` control plane and pinned by workers;
+- `MAXTUNE_MAIN_URL` + a 32-byte (64 hex character) `FLEET_SHARED_KEY` /
+  `APPLE_DECRYPTOR_SHARED_KEY` — no Upstash or provider credentials on the VM;
+- conservative `WRAPPER_MAX_CONCURRENCY=1`, appropriate initial capacity for a
+  free/weak e2-micro. Increase only after measuring CPU/memory on a larger VM.
 
-**Alternatives**: any always-on Linux box can run `wrapper-lite-rootless` (user
-namespaces, no QEMU — near-native speed); a Windows machine runs
-`tools\wrapper\wrapper-lite-qemu.exe` directly (only while it's on).
+Workers cannot pass custom auth headers or TLS pins through `amdl` directly.
+They therefore open a short-lived loopback proxy (`lib/apple-wrapper-client.ts`)
+that injects Bearer authentication and verifies the pinned certificate before
+forwarding to the remote decryptor. Static local unauthenticated wrappers remain
+a compatibility path, but registered fleet decryptors are the protected path.
+Firewall source restrictions are still recommended defense in depth.
+
+**Alternatives**: any always-on Linux box can run the same decryptor folder;
+a Windows machine can run `tools\wrapper\wrapper-lite-qemu.exe` locally for
+development (only while it is on).
 
 ## Upstream API architecture (per platform)
 
@@ -171,7 +259,20 @@ namespaces, no QEMU — near-native speed); a Windows machine runs
   the compatibility device client when unset). User bearer sessions are still
   required for playback. Genre is genuinely absent from Tidal's catalog API —
   don't fabricate.
-- **Amazon** — hosted gateway (`amz.dezalty.com`) + optional mobile session JSON.
+- **Amazon** DIRECT-PATH UPDATE (current): metadata/search/albums and download
+  resolution now use the direct signed mobile API first (amazonSearchDirect/
+  amazonMuseLookup in lib/platforms/amazon.ts + tools/amz-manifest.py):
+  textsearch/muse/getDashManifestsV2 POSTs signed with the session ADP token +
+  RSA key (x-adp-signature over method/path/date/body/adp_token; the exact
+  signed bytes and the full coral header set incl. content-encoding: amz-1.0
+  are required or Amazon answers UnknownOperationException). AMAZON_SESSION_JSON
+  must be the FULL mobile export (adp_token, device_private_key_pem,
+  customer_id, device_serial/type, website_cookies). MPD init/media ranges
+  often have one-off-box gaps; amz-manifest.py normalizes them into a
+  contiguous byte-exact cover. Widevine keys prefer the local pywidevine path
+  when data/amazon-device.wvd exists. The hosted gateway is fallback-only
+  behind a 5-minute circuit breaker. Original gateway notes:
+**Amazon** (legacy gateway) — hosted gateway (`amz.dezalty.com`) + optional mobile session JSON.
   Gateway JWT expiry is detected locally; refresh uses the exported website
   cookies, then the fresh credential is mirrored through the Redis-backed token
   pool for web/worker sharing. The admin `import-amazon-session` action stores
@@ -220,11 +321,20 @@ namespaces, no QEMU — near-native speed); a Windows machine runs
 
 ## Production queue architecture (current)
 
-- Queue mode is active when `UPSTASH_REDIS_URL` + `UPSTASH_REDIS_TOKEN` are set.
-  Job state lives in Redis hashes `job:<id>`; queue lists contain only ids.
-  Claims, cancellation, delayed retry, heartbeats, and stale recovery are Lua
-  scripts in `lib/queue.ts` — do not replace them with non-atomic RPOP/ZADD
-  sequences.
+- Queue mode is active when `UPSTASH_REDIS_URL` + `UPSTASH_REDIS_TOKEN` (or
+  their `UPSTASH_REDIS_REST_*` aliases) are set. Optional indexed standbys
+  (`UPSTASH_REDIS_URL_2`/`TOKEN_2`, up to 16) or `UPSTASH_REDIS_ACCOUNTS` JSON
+  form a per-process failover pool. Only deterministic quota/auth rejections
+  fail over long-term; generic transient rate limits use a much shorter cooldown,
+  and ambiguous network errors never fail over because the accounts are
+  independent databases and replaying a possibly committed write would create
+  split-brain state. Failover is sticky for a cooldown and preserves availability
+  for new work, but it cannot migrate jobs already stored in the exhausted
+  account. Job enqueue is a single Lua script so the critical
+  create+push transition is atomic across that boundary. Job state lives in
+  Redis hashes `job:<id>`; queue lists contain only ids. Claims, cancellation,
+  delayed retry, heartbeats, and stale recovery are Lua scripts in
+  `lib/queue.ts` — do not replace them with non-atomic RPOP/ZADD sequences.
 - Workers use file-backed production (`stageToFile`) and streamed R2 uploads
   (`cachePutFile`). Do not reintroduce `produceTrackBytes`/`tagAndEncode` in
   worker hot paths; those buffer whole tracks and tagged outputs in memory.
@@ -242,13 +352,16 @@ namespaces, no QEMU — near-native speed); a Windows machine runs
   audio credentials contribute only an opaque credential-scope hash so one
   user's entitled artifact cannot become another user's cache hit. Pool/env
   credential jobs intentionally share the pool-scoped cache.
-- Track and album-zip POSTs reserve short-lived Redis dedupe keys derived from
-  those output recipes; duplicate browser/client submissions attach to the
-  existing job instead of occupying another queue slot. Autocomplete searches
+- Track and album-zip POSTs reserve Redis dedupe keys derived from those output
+  recipes for the job-state lifetime; duplicate browser/client submissions attach
+  to the existing job instead of occupying another queue slot. `GLOBAL_MAX_INFLIGHT`
+  (default 3) is enforced atomically inside the claim Lua across all worker
+  processes, and multi-capability workers claim the oldest head across their
+  capability queues rather than priority-starving one platform. Autocomplete searches
   pass `light=1`, which skips nonessential per-item enrichment; submitted
   searches render light rows first and merge the fully enriched response when
-  it arrives. Homepage "recently downloaded" entries are browser-local
-  localStorage metadata, not a server-wide history.
+  it arrives. Homepage "recently downloaded" entries come from the server-side
+  global registry described above, not per-browser localStorage.
 - Queue-mode GET endpoints are intentionally non-blocking. Clients poll
   `/api/job-status` and only call GET after `stage=done`; the GET redirects to
   a freshly presigned artifact URL. Long-polling the web service defeats the
@@ -295,3 +408,159 @@ namespaces, no QEMU — near-native speed); a Windows machine runs
   `TIDAL_CLIENT_ID`/`TIDAL_CLIENT_SECRET` for production. Playback still requires
   a user session/refresh token and remains entitlement/region gated; do not
   fabricate metadata or substitute another provider.
+
+
+## Fleet scaling, resync + push (current)
+
+- **Hard-refresh resync**: `lib/pending-downloads.ts` is a localStorage registry
+  of in-flight job ids (24h TTL matching server jobs). `components/download-resumer.tsx`
+  runs once per page load, re-enters unfinished jobs into the status-bar queue through
+  `resumePendingDownload` in `lib/download-job.tsx` — the same monitor/deliver lifecycle
+  fresh downloads use. Cross-tab double delivery is prevented by the `claimDelivery`
+  write-then-verify lock. Entries are removed when the browser download manager owns
+  the file, on terminal error, or on cancel.
+- **Multi-worker fleet**: workers heartbeat `publicUrl` (env `WORKER_SELF_URL`, falling
+  back to `WORKER_PUBLIC_URL`) into the Redis `workers` hash. Live-artifact handoffs are
+  routed per-job to the producing worker via `liveUrlForJobRouted` in `lib/live-download.ts`;
+  stale entries (>90s) fall back to the static single-worker URL. Inflight caps are
+  per-capability: the claim Lua counts inflight jobs per queue lane and enforces
+  `GLOBAL_MAX_INFLIGHT_GENERIC`/`GLOBAL_MAX_INFLIGHT_APPLE` (both default to
+  `GLOBAL_MAX_INFLIGHT`); reported capacity is the sum of lanes. Scale the apple
+  lane with decryptor count, never worker count.
+- **`worker-standalone/`** is a self-contained deployable artifact repo: prebuilt
+  `worker.mjs` (its only non-builtin runtime dependencies are `ffmpeg-static` and
+  `sharp`; both are esbuild externals — verify boot after changing dynamic imports),
+  slim package.json+lock, the three python tools,
+  `provision-worker.sh`, Dockerfile, render.yaml, `.env.example`. It contains no
+  TypeScript source BY DESIGN — lib/ is shared with the web app, so copying source
+  would create version drift; the bundle is the atomic artifact.
+  `npm run sync:worker-standalone` rebuilds the bundle and copies everything in one
+  step (`tools/sync-worker-standalone.mjs`) — sync + commit + push is the entire
+  worker-update workflow.
+- **Apple decryptor fleet**: `lib/apple-wrapper-registry.ts` — standalone wrappers
+  self-register in the Redis `applewrappers` hash via `apple-decryptor/register.mjs`
+  (zero-dependency sidecar, heartbeats /status regions every 45s, deregisters on
+  shutdown; entries go stale after 120s; `WRAPPER_PUBLIC_URL=auto:gcp` re-resolves
+  the VM external IP from the GCP metadata server every heartbeat so ephemeral-IP
+  rotation self-heals). `downloadAppleNative` merges registered wrappers with static
+  `APPLE_WRAPPER_URL` (deduped, re-probed), prefers un-leased wrappers while
+  configured order breaks ties, and holds a 5-min Redis lease (`wrapperlease:*`,
+  renewed during long amdl runs) for the decryption duration so parallel jobs spread
+  across instances. Lease failures never block downloads. `apple-decryptor/setup.sh`
+  provisions a fresh Debian VM end-to-end: docker, the upstream NATIVE x86_64
+  wrapper-lite release (no QEMU — the current upstream distribution is the
+  wrapper+rootfs zip built through their own Dockerfile), a restart-persistent
+  container, and the systemd sidecar service. The QEMU/data.img recipe further up
+  this file describes the LEGACY deployment; new decryptors use the native flow.
+- **Web push**: `public/sw.js` + `components/push-manager.tsx` + `app/api/push-subscribe`.
+  Permission is asked lazily inside the real download-click gesture (`__maxtuneAskPush`),
+  never on page load. Subscriptions live in Redis (`pushsub:<hash>`, indexed in
+  `pushsubs:index`, 30d TTL) with the job ids the browser waits for. The worker fans
+  out completion pushes via `lib/push-notify.ts` (web-push, VAPID envs); dead
+  subscriptions (404/410) are pruned. Honest model: the push is a doorbell — tapping
+  it opens the app and the resumer delivers the file. Silent background file writes
+  are impossible by browser design.
+
+
+## Progress UX + full-audio verification (latest pass)
+
+- `tools/test-fresh.py` - fresh-track e2e test: downloads never-cached tracks
+  per platform and compares ffmpeg-probed duration against metadata duration.
+  Use it to distinguish full-length audio from previews (R2 cache hits would
+  otherwise mask regressions - always test with tracks never downloaded before).
+- Verified with a paid Apple Music account: amdl produces FULL-LENGTH ALAC
+  (258.4s vs 258s meta, 44.1kHz/1032kbps) on the first attempt. If users report
+  previews, the cause is account entitlement or transient wrapper slowness - the
+  pipeline itself is correct. Free-tier Qobuz/Spotify/Deezer accounts yield
+  correctly flagged previews or tier-limited bitrates by design.
+- Status bar stage vocabulary is platform-aware (`stageVisual` in
+  lib/download-job.tsx): explicitly DRM-protected platforms (apple/amazon/
+  spotify) use protected-stream/decryption wording, tidal only says it is
+  checking stream protection, and deezer/qobuz use ordinary source/fetch
+  wording. Amazon decrypts in its processing/ffmpeg stage rather than during
+  the encrypted byte fetch. Progress is
+  client-side interpolated (280ms ticker, per-stage caps, monotonic) - never
+  runs backwards, never sits frozen.
+- Worker emits "Verifying artifact" once the R2 upload stream hits 100% -
+  the remaining time is integrity verification + cache accounting, not upload.
+- amdl retries transient network failures up to 3 attempts per quality tier;
+  configured wrapper order is respected (local wrappers are dramatically faster
+  for per-fragment decryption round-trips than remote TCG instances - do not
+  re-randomize the probe order).
+- The Apple resolver in server-download.ts additionally retries the WHOLE
+  native resolution once on transient network-class failure before any preview
+  fallback is considered - large-file decrypt stalls through the remote TCG
+  wrapper are intermittent (the same track failed at the same fragment position
+  twice, then a fresh job produced the full 69.6MB hi-res ALAC first-try).
+  Deterministic failures (region/entitlement/auth) must never retry.
+- Native Apple resolutions remain serialized inside each worker process, and
+  are now also serialized across the fleet by atomic wrapper leases. A weak
+  QEMU/e2-micro decryptor should start at `WRAPPER_MAX_CONCURRENCY=1`; extra
+  Apple jobs are deferred in the queue instead of piling onto the same wrapper.
+  Scale the Apple lane with the number/capacity of decryptors, not with worker
+  count.
+- Dedupe keys must never capture terminal PREVIEW jobs. A preview is a degraded
+  placeholder; attaching re-downloads to it for 24h locked users into 30s clips
+  even after the native path recovered (this was the user-visible "always a
+  preview" bug for Such a Whore). `isPreview` lives inside resultJson in the
+  job hash - check there, not top level.
+- Preview fallback is restricted to deterministic account-level answers
+  (`entitlement`/`auth` kinds only). Infrastructure failures - wrapper down,
+  network loss, decrypt timeouts - are `network`/`unavailable` and surface
+  honest errors; `network` kinds auto-retry in the queue (JOB_MAX_ATTEMPTS)
+  so jobs self-heal when the wrapper recovers. amdl's "Failed to get token"
+  means the lite-server is unreachable (infrastructure), NOT an account
+  problem - the classifier maps wrapper/lite-server/decrypt-stall messages
+  to `network` deliberately. Never reintroduce infra-to-preview degradation:
+  a 30s clip masquerading as success is worse than an honest retryable error.
+- Progress UX contract: the bar tracks MUSIC PRODUCTION ONLY. R2
+  upload/verification is internal and renders as "Finalizing your download"
+  without byte details; the bar hits exactly 100% at the moment the browser
+  handoff fires (liveReady) - never before, never after. The collapsed pill
+  shows shortDesc (verb + downloaded MB) only. DRM resolution/decryption shows
+  the Cube3D component, not a static icon.
+
+## Fleet scheduling + simplified setup (current)
+
+- `lib/account-scheduler.ts` is the authoritative distributed account scheduler.
+  Playback accounts are leased atomically in Redis sorted sets using unique
+  holder fencing tokens, TTL expiry, compare-and-renew, compare-and-release,
+  cooldowns, and hashed credential fingerprints. Never replace these operations
+  with non-atomic GET/DEL sequences and never silently use a leased account.
+- Stream-producing providers keep the account lease until the stream closes;
+  file-producing native paths release after the file is fully produced. Spotify
+  full audio is represented as one virtual connected-OAuth account because one
+  librespot session cannot safely carry parallel streams. Account capacity is
+  scheduling backpressure, not provider failure: workers call
+  `deferJobForCapacity` and do not consume provider retry attempts for it.
+- Standalone workers should use bootstrap mode: `MAXTUNE_MAIN_URL` plus a
+  32-byte/256-bit `FLEET_SHARED_KEY` (or split `WORKER_SHARED_KEY`). The worker
+  bootstrap entrypoint must dynamically initialize the worker only after env is
+  filled because `lib/queue.ts` captures Redis/encryption env at module load.
+  Direct env vars still override bootstrap for advanced isolated workers.
+- Render free-tier workers default to `WORKER_CONCURRENCY=3`. Do not lower that
+  default; document conservative measurement-based increases for larger hosts.
+- `/api/fleet` is machine-to-machine only: constant-time Bearer comparison,
+  rate limiting, no-store responses, worker bootstrap allowlist, and decryptor
+  registry writes. It must never expose `ADMIN_PASSWORD`, VAPID keys, metrics
+  tokens, or arbitrary environment variables.
+- Admin `/api/admin` stats now include fleet workers, decryptors, queue depths,
+  counters, and occupied/cooling account state. Output must remain masked —
+  never return raw provider tokens in fleet snapshots.
+
+
+## Public account-status + donation UX (current)
+
+- `/api/account-status` is public-safe aggregate evidence only. It must never expose provider tokens, donor labels, wrapper URLs, or credential-identifying metadata. Statuses are cached for one hour; Qobuz/Deezer/Tidal/Apple are cheaply revalidated where their account endpoints allow it, Spotify uses OAuth `/v1/me` when OAuth material exists, and Amazon otherwise relies on learned download evidence. Unknown is honest — do not present inferred tiers as certain.
+- Spotify token-pool entries are metadata client credentials, not playback accounts; public Spotify playback status represents only the connected OAuth/native session.
+- Front-page statuses live in `components/account-status-panel.tsx`, below the platform/filter row and outside the select menu. The developer note is `siteNote` in admin settings and renders through `components/site-notice.tsx` only in the clean home state. The donate-account entry point remains visible in search/result states.
+- `components/account-modals.tsx` owns donation and limited-tier confirmation modals through `lib/ui-events.ts`; download orchestration should use that bridge rather than duplicating modal state.
+- `/api/account-donation` is a contact-offer form, never a credential-collection form. It rate-limits, strips control characters, rejects obvious pasted secrets, stores privately, and sends mail only through SMTP env vars. Never commit mailbox passwords; Gmail normally requires an app password or SMTP relay.
+
+
+## Front-page reports/status UX (current)
+
+- User reports are submitted through Settings ? Make a report ? `POST /api/reports`; storage is Redis plus local JSONL fallback in `lib/reports.ts`. Admin management lives in `/api/admin` actions `report-status` and `report-delete` and the Operations admin report inbox. Reports may contain contact details: never expose them publicly.
+- `/api/account-status` must remain fast and evidence-based. Slow provider probes refresh in the background; stale or persisted evidence may be served while probes finish. Do not make the home page or download clicks wait for unbounded hourly probes.
+- Gmail SMTP app passwords are often pasted with spaces in four-character groups. `app/api/account-donation` strips whitespace for Gmail authentication; never hardcode or print the mailbox secret.
+- The free-tier/limited-download warning is per platform. Cancelling must never suppress later attempts; only the explicit "don't show again" checkbox may persist suppression in localStorage. Deezer has distinct full-freemium wording; other platforms use 30-second-preview wording.

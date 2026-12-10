@@ -8,6 +8,20 @@ export function proxiedImg(url: string | null | undefined): string {
     return `/api/image-proxy?url=${encodeURIComponent(url)}`;
 }
 
+// Metadata often carries the app-relative proxy wrapper rather than the raw CDN
+// URL. Registry/storage code should persist the canonical upstream URL so it
+// remains renderable outside the original request context.
+export function unproxyArtworkUrl(url: string | null | undefined): string {
+    if (!url) return '';
+    const m = url.match(/\/api\/image-proxy\?url=([^&]+)/);
+    if (!m) return url;
+    try {
+        return decodeURIComponent(m[1]);
+    } catch {
+        return '';
+    }
+}
+
 // Provider artwork CDN suffixes. Shared by the image proxy and the download
 // pipeline's direct artwork fetch — accepting arbitrary user-supplied URLs here
 // would turn the server into an authenticated internal-network fetcher (SSRF).

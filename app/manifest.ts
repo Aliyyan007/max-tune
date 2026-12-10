@@ -1,21 +1,36 @@
 import type { MetadataRoute } from 'next';
 
 export default function manifest(): MetadataRoute.Manifest {
+    const appName = process.env.NEXT_PUBLIC_APPLICATION_NAME || 'Max Tune';
     return {
-        name: process.env.NEXT_PUBLIC_APPLICATION_NAME! === 'Qobuz-DL' ? 'Qobuz Downloader' : process.env.NEXT_PUBLIC_APPLICATION_NAME!,
-        short_name: process.env.NEXT_PUBLIC_APPLICATION_NAME!,
-        description: 'A frontend browser client for downloading music from Qobuz, .',
+        name: appName,
+        short_name: appName,
+        description: 'A multi-platform music downloader for high-quality audio, built and maintained by Aliyyan.',
         start_url: '/',
         scope: '/',
         display: 'standalone',
-        background_color: '#000000',
-        theme_color: '#000000',
+        background_color: '#090711',
+        theme_color: '#151225',
         orientation: 'portrait',
+        categories: ['music', 'entertainment', 'utilities'],
         icons: [
             {
-                src: 'https://avatars.githubusercontent.com/u/181405705?s=200&v=4',
-                sizes: '200x200',
-                type: 'image/png'
+                src: '/icons/maxtune-192.png',
+                sizes: '192x192',
+                type: 'image/png',
+                purpose: 'any'
+            },
+            {
+                src: '/icons/maxtune-512.png',
+                sizes: '512x512',
+                type: 'image/png',
+                purpose: 'any'
+            },
+            {
+                src: '/icons/maxtune-maskable-512.png',
+                sizes: '512x512',
+                type: 'image/png',
+                purpose: 'maskable'
             }
         ]
     };

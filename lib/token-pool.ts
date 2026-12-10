@@ -139,7 +139,7 @@ export function getSetting(key: string): string | undefined {
 }
 
 /** Keys admin is allowed to set remotely. */
-export const SETTABLE_KEYS = new Set(['appleWrapperUrl', 'tidalRefreshToken']);
+export const SETTABLE_KEYS = new Set(['appleWrapperUrl', 'tidalRefreshToken', 'siteNote']);
 
 export function setSetting(key: string, value: string) {
     if (!SETTABLE_KEYS.has(key)) throw new Error(`unknown setting ${key}`);
@@ -224,6 +224,11 @@ export type DownloadTokenCandidate = {
     region?: string;
     tier?: PoolEntry['tier'];
     fullAudio?: PoolEntry['fullAudio'];
+    // True only for the plan's last-resort segment (known free-tier or recently
+    // full-audio-blocked pool entries). Fleet rotation may reorder candidates
+    // within each segment, but must never promote this segment ahead of
+    // premium/unknown accounts.
+    deprioritized?: boolean;
 };
 
 export type DownloadTokenPlan = {
@@ -242,9 +247,9 @@ export function downloadTokenPlan(platform: string, envVar: string | undefined, 
     const rot = entries.length ? (store.counters[platform] = (store.counters[platform] ?? 0) + 1) % entries.length : 0;
     const ordered = entries.length ? [...entries.slice(rot), ...entries.slice(0, rot)] : [];
     const candidates: DownloadTokenCandidate[] = [];
-    const add = (token: string | undefined, origin: DownloadTokenCandidate['origin'], entry?: PoolEntry) => {
+    const add = (token: string | undefined, origin: DownloadTokenCandidate['origin'], entry?: PoolEntry, deprioritized = false) => {
         if (token && !candidates.some((c) => c.token === token)) {
-            candidates.push({ token, origin, label: entry?.label, region: entry?.region, tier: entry?.tier, fullAudio: entry?.fullAudio });
+            candidates.push({ token, origin, label: entry?.label, region: entry?.region, tier: entry?.tier, fullAudio: entry?.fullAudio, deprioritized });
         }
     };
     add(userToken, 'user');
@@ -270,7 +275,7 @@ export function downloadTokenPlan(platform: string, envVar: string | undefined, 
     // the same provider's authorized preview when every capable account fails.
     for (const entry of [...freeTier, ...recentlyBlocked]) {
         entry.lastUsedAt = Date.now();
-        add(entry.token, 'pool', entry);
+        add(entry.token, 'pool', entry, true);
     }
     return { candidates, activeAccounts: entries.length + envTokens.filter((token) => !entries.some((e) => e.token === token)).length, blockedAccounts: blocked };
 }
@@ -362,7 +367,8 @@ export const admin = {
             jobs,
             poolStats,
             settings: {
-                appleWrapperUrl: getSetting('appleWrapperUrl') ?? null
+                appleWrapperUrl: getSetting('appleWrapperUrl') ?? null,
+                siteNote: getSetting('siteNote') ?? null
             }
         };
     },
