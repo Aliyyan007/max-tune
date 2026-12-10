@@ -99,18 +99,24 @@ export default function RecentPlayer() {
                 audio.pause();
             }
         };
+        const resumeAfterHiddenPage = () => {
+            if (!pauseOnHidden || document.hidden || !pausedForHiddenTab) return;
+            pausedForHiddenTab = false;
+            void tryPlay();
+        };
         const onVisibilityChange = () => {
             if (!pauseOnHidden) return;
-            if (document.hidden) {
-                pauseForHiddenPage();
-            } else if (pausedForHiddenTab) {
-                pausedForHiddenTab = false;
-                void tryPlay();
-            }
+            if (document.hidden) pauseForHiddenPage();
+            else resumeAfterHiddenPage();
         };
         const onPageHide = () => pauseForHiddenPage(true);
+        // Mobile browsers may restore a frozen tab through the back/forward
+        // cache without a reliable visibility transition. pageshow is the
+        // resume counterpart for that path.
+        const onPageShow = () => resumeAfterHiddenPage();
         document.addEventListener('visibilitychange', onVisibilityChange);
         window.addEventListener('pagehide', onPageHide);
+        window.addEventListener('pageshow', onPageShow);
 
         // Recovery for transient CDN/network stalls and browsers that pause media
         // after a long background period. Playback remains user-volume controlled;
@@ -139,6 +145,7 @@ export default function RecentPlayer() {
             audio.removeEventListener('error', onError);
             document.removeEventListener('visibilitychange', onVisibilityChange);
             window.removeEventListener('pagehide', onPageHide);
+            window.removeEventListener('pageshow', onPageShow);
             window.removeEventListener('pointerdown', unlock, { capture: true } as any);
             window.removeEventListener('keydown', unlock, { capture: true } as any);
             registerPlayerAudio(null);
