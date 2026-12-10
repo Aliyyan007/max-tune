@@ -146,11 +146,11 @@ export function cacheKeyFor(spec: {
 }): string {
     const appleEpoch = spec.source.startsWith('apple');
     const recipe = stableNormalize({
-        // Apple epoch 2: metadata-aware rendition selection + repaired amdl can
-        // produce true ALAC for recordings whose older ladder cached honest but
-        // lower-quality AAC fallbacks. Cache is an optimization, never a reason
-        // to freeze a track at a formerly degraded quality.
-        v: spec.source === 'qobuz' ? 5 : appleEpoch ? 6 : 4,
+        // Apple epoch 7: metadata-aware rendition selection + the repaired
+        // amdl v0.1.4 binary can produce true ALAC for recordings whose older
+        // ladder cached honest but lower-quality AAC fallbacks. Cache is an
+        // optimization, never a reason to freeze a track at degraded quality.
+        v: spec.source === 'qobuz' ? 5 : appleEpoch ? 7 : 4,
         source: spec.source,
         credentialScope: credentialScope(spec.source, spec.tokens),
         id: String(spec.id),
