@@ -41,14 +41,16 @@ for source, q in TESTS:
         art = ((alb.get('image') or {}).get('large')) or ((alb.get('image') or {}).get('small')) or ''
         spec = {
             'source': source, 'id': str(t.get('id')), 'quality': '27',
-            # Metadata tags are part of the artifact cache recipe. A nonce in the
-            # title therefore forces a genuinely fresh produce even when this same
-            # song was previously downloaded, without changing provider resolution.
+            # v8 cache recipes intentionally exclude mutable display metadata,
+            # so a title nonce no longer bypasses the artifact cache. Vary the
+            # legitimate artwork-processing recipe instead; provider resolution
+            # and audio quality remain unchanged.
             'title': (t.get('title') or 'Unknown') + f' [fresh-{TEST_NONCE}]', 'artist': artist or 'Unknown',
             'album': alb.get('title') or 'Unknown',
             'filename': f'fresh-{source}-test', 'applyMeta': True, 'codec': 'SOURCE',
             'artUrl': art or 'https://static.qobuz.com/images/covers/placeholder.jpg',
             'tokens': {}, 'country': 'US', 'duration': dur,
+            'albumArtQuality': 0.90 + (int(TEST_NONCE) % 900) / 10000,
         }
         st, j, _ = req('/api/download-file', 'POST', spec)
         job = j.get('data', {}).get('job')

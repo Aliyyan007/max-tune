@@ -70,8 +70,8 @@ function nonEmpty(value: unknown): string | undefined {
 }
 
 /** Environment values a worker needs from the main deployment. The response is
- * deliberately an allowlist — ADMIN_PASSWORD, VAPID keys, metrics tokens and
- * other web-only secrets are never bootstrapable. */
+ * deliberately an allowlist — ADMIN_PASSWORD, METRICS_TOKEN and other
+ * operator/control secrets are never bootstrapable. */
 export function collectWorkerBootstrapEnv(includeProviderSecrets = process.env.WORKER_BOOTSTRAP_INCLUDE_PROVIDER_SECRETS !== '0'): Record<string, string> {
     const out: Record<string, string> = {};
     for (const key of BOOTSTRAP_KEYS) {
@@ -194,6 +194,27 @@ export async function bootstrapWorkerEnvironment(): Promise<WorkerBootstrapResul
         if (attempt < 5) await new Promise((r) => setTimeout(r, 3000 + attempt * 1500));
     }
     return { bootstrapped: false, reason: lastError };
+}
+
+/** Ask the main web service to fan out a completion push for a job. VAPID's
+ * private key intentionally never enters worker bootstrap; it remains confined
+ * to the web service, while workers use their existing machine credential only
+ * to report that an already-terminal job is ready. */
+export async function relayJobCompletionPush(jobId: string, title: string, body: string): Promise<boolean> {
+    const endpoint = fleetEndpointFromEnv();
+    const secret = effectiveWorkerSecret();
+    if (!endpoint || !secret || secret.length < 32) return false;
+    try {
+        const res = await fetch(endpoint, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${secret}` },
+            body: JSON.stringify({ action: 'push-complete', jobId, title, body }),
+            signal: AbortSignal.timeout(10_000)
+        });
+        return res.ok;
+    } catch {
+        return false;
+    }
 }
 
 export function effectiveWorkerSecret(): string | undefined {

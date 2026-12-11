@@ -75,6 +75,7 @@ const SearchView = () => {
     const [searching, setSearching] = useState<boolean>(false);
     const [searchError, setSearchError] = useState<string>('');
     const searchSeq = useRef(0);
+    const searchAbort = useRef<AbortController | null>(null);
     const { settings } = useSettings();
     const { country } = useCountry();
     const { platform } = usePlatform();
@@ -93,65 +94,53 @@ const SearchView = () => {
 
     const [scrollTrigger, isInView] = useInView();
 
-    const fetchMore = () => {
-        if (loading) return;
+    const fetchMore = async () => {
+        if (loading || !results) return;
+        const currentResults = results;
+        const currentSection = currentResults[searchField];
+        if (!currentSection) return;
         setLoading(true);
         const filter = filterData.find((fd) => fd.value == searchField) || filterData[0];
-        if (filter.searchRoute) {
-            axios
-                .get('/api/' + filter.searchRoute + `?q=${query}&offset=${results![searchField].items.length}&source=${platform}`, {
-                    headers: { 'Token-Country': country, ...serviceHeaders() }
-                })
-                .then((response) => {
-                    if (response.status === 200) {
-                        const newResults = {
-                            ...results!,
-                            [searchField]: {
-                                ...results![searchField],
-                                items: [...results![searchField].items, ...response.data.data[searchField].items].filter(Boolean)
-                            }
-                        };
-                        setLoading(false);
-                        if (query === response.data.data.query) setResults(newResults);
-                    }
-                });
-        } else {
-            axios
-                .get(`/api/get-music?q=${query}&offset=${results![searchField].items.length}&source=${platform}`, {
-                    headers: { 'Token-Country': country, ...serviceHeaders() }
-                })
-                .then((response) => {
-                if (response.status === 200) {
-                    let newResults = {
-                        ...results!,
-                        [searchField]: {
-                            ...results!.albums,
-                            items: [...results!.albums.items, ...response.data.data.albums.items]
-                        }
-                    };
-                    filterData.map((filter) => {
-                        newResults = {
-                            ...newResults,
-                            [filter.value]: {
-                                ...results![filter.value as QobuzSearchFilters],
-                                items: [...results![filter.value as QobuzSearchFilters].items, ...response.data.data[filter.value].items].filter(Boolean)
-                            }
-                        };
-                    });
-                    setLoading(false);
-                    if (query === response.data.data.query) setResults(newResults);
-                }
+        const route = filter.searchRoute || 'get-music';
+        try {
+            const response = await axios.get(`/api/${route}?q=${encodeURIComponent(query)}&offset=${currentSection.items.length}&source=${platform}`, {
+                headers: { 'Token-Country': country, ...serviceHeaders() }
             });
+            if (response.status !== 200) return;
+            const incomingSection = response.data?.data?.[searchField];
+            if (!Array.isArray(incomingSection?.items)) return;
+            setResults((previous) => {
+                // Pagination responses are only valid for the exact result object
+                // that requested them. Platform switches clear that object while
+                // older provider requests are still in flight.
+                if (previous !== currentResults) return previous;
+                const previousSection = previous[searchField];
+                if (!previousSection) return previous;
+                return {
+                    ...previous,
+                    [searchField]: {
+                        ...previousSection,
+                        ...incomingSection,
+                        items: [...previousSection.items, ...incomingSection.items].filter(Boolean)
+                    }
+                };
+            });
+        } catch {
+            // A failed page must not wedge infinite scroll; the sentinel remains
+            // visible and the user can retry by scrolling or searching again.
+        } finally {
+            setLoading(false);
         }
     };
 
     useEffect(() => {
         if (searching) return;
-        if (isInView && results![searchField].total > results![searchField].items.length && !loading) fetchMore();
+        const section = results?.[searchField];
+        if (isInView && section && section.total > section.items.length && !loading) fetchMore();
         if (results?.switchTo) {
             setSearchField(results.switchTo);
         }
-    }, [isInView, results]);
+    }, [isInView, results, loading, searchField]);
 
     const cardRef = useRef<HTMLDivElement | null>(null);
     const [cardHeight, setCardHeight] = useState<number>(0);
@@ -227,6 +216,9 @@ const SearchView = () => {
 
     const onSearch = async (query: string, searchFieldInput: string = searchField) => {
         const seq = ++searchSeq.current;
+        searchAbort.current?.abort();
+        const controller = new AbortController();
+        searchAbort.current = controller;
         setQuery(query);
         setSearchError('');
         const filter = filterData.find((filter) => filter.value === searchFieldInput) || filterData[0];
@@ -238,13 +230,15 @@ const SearchView = () => {
         // Render the light catalog response as soon as it lands, then replace it
         // with the fully enriched rows in-place. Detail enrichment can legitimately
         // take several seconds on some providers and should not leave the page blank.
-        const fullRequest = axios.get(url, { headers });
+        // Superseded searches are aborted too — sequence guards alone stop stale
+        // UI writes, but they do not stop the server/provider work behind them.
+        const fullRequest = axios.get(url, { headers, signal: controller.signal });
         fullRequest.catch(() => {}); // a superseded search must not surface as an unhandled rejection
         let quickSet = false;
         try {
             if (!filter.searchRoute) {
                 try {
-                    const quickResponse = await axios.get(`${url}&light=1`, { headers });
+                    const quickResponse = await axios.get(`${url}&light=1`, { headers, signal: controller.signal });
                     if (seq !== searchSeq.current) return;
                     if (quickResponse.status === 200) {
                         quickSet = true;
@@ -264,10 +258,14 @@ const SearchView = () => {
                 setResults((previous) => mergeEnrichedResults(previous, enriched));
             }
         } catch (error: any) {
-            if (seq === searchSeq.current && !quickSet) setSearchError(error?.response.data?.error || error.message || 'An error occurred.');
+            if (seq === searchSeq.current && !quickSet && error?.code !== 'ERR_CANCELED') setSearchError(error?.response.data?.error || error.message || 'An error occurred.');
         }
         if (seq === searchSeq.current) setSearching(false);
     };
+
+    useEffect(() => {
+        return () => searchAbort.current?.abort();
+    }, []);
 
     useEffect(() => {
         if (country && query) onSearch(query);
@@ -280,6 +278,7 @@ const SearchView = () => {
 
     const filteredResults = useMemo(() => (results ? filterExplicit(results, settings.explicitContent) : null), [results, settings.explicitContent]);
     const visibleItems = filteredResults?.[searchField]?.items ?? [];
+    const activeSection = results?.[searchField];
 
     return (
         <>
@@ -292,9 +291,12 @@ const SearchView = () => {
                             scale: [1, 1.1, 1],
                             transition: { duration: 0.4, ease: 'easeInOut' }
                         });
+                        searchSeq.current++;
+                        searchAbort.current?.abort();
                         setQuery('');
                         setResults(null);
                         setSearchField('albums');
+                        setLoading(false);
                     }}
                     initial={{ opacity: 0, y: -25 }}
                     animate={logoAnimationControls}
@@ -373,12 +375,13 @@ const SearchView = () => {
                                     );
                                 }
                             )}
-                            {results![searchField].items.length < results![searchField].total &&
+                            {activeSection &&
+                                activeSection.items.length < activeSection.total &&
                                 [
                                     ...Array(
-                                        results![searchField].total > results![searchField].items.length + 30
+                                        activeSection.total > activeSection.items.length + 30
                                             ? 30
-                                            : results![searchField].total - results![searchField].items.length
+                                            : activeSection.total - activeSection.items.length
                                     )
                                 ].map((_, index) => {
                                     return (
@@ -392,7 +395,7 @@ const SearchView = () => {
                                     );
                                 })}
                         </div>
-                        {results![searchField].items.length >= results![searchField].total && (
+                        {activeSection && activeSection.items.length >= activeSection.total && (
                             <div className='w-full h-[40px] text-lg flex items-center justify-center font-semibold pt-8'>No more {searchField} to show.</div>
                         )}
                     </div>

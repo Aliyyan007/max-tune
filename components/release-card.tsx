@@ -85,9 +85,9 @@ const ReleaseCard = ({
                         <div className='space-y-0.5 p-4 flex justify-between relative overflow-x-hidden'>
                             <div className='w-full pr-9'>
                                 <p className='text-sm truncate capitalize font-bold'>
-                                    {!(getType(result) === 'artists') ? album.genre?.name : (result as QobuzArtist).albums_count != null ? (result as QobuzArtist).albums_count + ' Releases' : 'Releases'}
+                                    {!(getType(result) === 'artists') ? album?.genre?.name : (result as QobuzArtist).albums_count != null ? (result as QobuzArtist).albums_count + ' Releases' : 'Releases'}
                                 </p>
-                                {!(getType(result) === 'artists') && (
+                                {!(getType(result) === 'artists') && album?.released_at && (
                                     <p className='text-xs truncate capitalize font-medium'>{new Date(album.released_at * 1000).getFullYear()}</p>
                                 )}
                                 {!(getType(result) === 'artists') && (

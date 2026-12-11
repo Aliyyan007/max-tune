@@ -408,7 +408,17 @@ development (only while it is on).
   `ALLOW_USER_APPLE_WRAPPER=1`; arbitrary wrapper endpoints are a blind-SSRF
   primitive. Prefer operator env/admin configuration.
 - Redis-inline results are development-only. Production workers fail if R2 is
-  absent unless `ALLOW_INLINE_RESULTS=1` is explicitly set.
+  absent unless `ALLOW_INLINE_RESULTS=1` is explicitly set; `/ready` also fails
+  in production when artifact storage is absent rather than accepting jobs that
+  cannot complete. `cache:meta` entries intentionally share the lifetime of the
+  LRU index (no independent 30d TTL); expiring size metadata separately made
+  `cache:total` drift upward. Eviction falls back to an R2 HEAD for legacy
+  entries missing size metadata before subtracting bytes.
+- `/api/metrics` is closed by default in both web and worker: without
+  `METRICS_TOKEN` it returns 503, and with it requires Bearer auth. Catalog
+  read/search endpoints share a modest per-IP limiter (`catalog:<ip>`, 180/min)
+  so scraping cannot burn provider quotas while normal platform switching
+  remains comfortable.
 - Set `JOB_PAYLOAD_ENCRYPTION_KEY` in production. It encrypts job payloads,
   result URLs/metadata, sensitive errors, and Redis-bridged credential pool
   values with AES-GCM. Losing/rotating it makes existing encrypted jobs unreadable.
@@ -560,7 +570,11 @@ development (only while it is on).
 - `/api/fleet` is machine-to-machine only: constant-time Bearer comparison,
   rate limiting, no-store responses, worker bootstrap allowlist, and decryptor
   registry writes. It must never expose `ADMIN_PASSWORD`, VAPID keys, metrics
-  tokens, or arbitrary environment variables.
+  tokens, or arbitrary environment variables. Completion pushes therefore use
+  the authenticated `push-complete` relay: workers report only a terminal job
+  id/title, and the web service re-checks `stage=done` before using its private
+  VAPID keys. Wrapper registrations carry a secret-holder hash so one fleet
+  credential cannot overwrite/deregister another machine's existing wrapper.
 - Admin `/api/admin` stats now include fleet workers, decryptors, queue depths,
   counters, and occupied/cooling account state. Output must remain masked —
   never return raw provider tokens in fleet snapshots.

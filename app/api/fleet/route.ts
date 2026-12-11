@@ -1,8 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import crypto from 'crypto';
-import { cmd, queueEnabled } from '@/lib/queue';
+import { cmd, jobGet, queueEnabled } from '@/lib/queue';
 import { clientIp, rateLimit, rateLimitReset } from '@/lib/rate-limit';
 import { collectWorkerBootstrapEnv, effectiveDecryptorSecret, effectiveWorkerSecret } from '@/lib/fleet-config';
+import { notifyJobCompleted, pushEnabled } from '@/lib/push-notify';
 
 export const runtime = 'nodejs';
 
@@ -60,6 +61,7 @@ function validateWrapperUrl(raw: unknown): { url?: string; error?: string } {
 // POST /api/fleet — authenticated machine-to-machine control plane.
 // Actions:
 //   worker-bootstrap         bootstrap a standalone worker's allowlisted env
+//   push-complete            relay a verified completion push through web-held VAPID keys
 //   register-apple-wrapper   heartbeat/register one decryptor
 //   deregister-apple-wrapper graceful decryptor shutdown
 export async function POST(request: NextRequest) {
@@ -70,7 +72,7 @@ export async function POST(request: NextRequest) {
     const body = await request.json().catch(() => null);
     const action = String(body?.action ?? '');
     const token = bearerToken(request);
-    const expected = action === 'worker-bootstrap' ? effectiveWorkerSecret() : effectiveDecryptorSecret();
+    const expected = action === 'worker-bootstrap' || action === 'push-complete' ? effectiveWorkerSecret() : effectiveDecryptorSecret();
     if (!validSecret(expected)) {
         return json({ success: false, error: 'fleet secret is not configured on the main service' }, 503);
     }
@@ -90,11 +92,34 @@ export async function POST(request: NextRequest) {
             });
         }
 
+        if (action === 'push-complete') {
+            const jobId = String(body?.jobId ?? '').trim();
+            if (!/^[A-Za-z0-9_-]{8,128}$/.test(jobId)) return json({ success: false, error: 'valid jobId required' }, 400);
+            const j = await jobGet(jobId).catch(() => null);
+            if (!j || j.stage !== 'done') return json({ success: false, error: 'job is not complete' }, 409);
+            const clean = (v: unknown, max: number) => String(v ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, max);
+            const sent = pushEnabled()
+                ? await notifyJobCompleted(
+                    jobId,
+                    clean(body?.title, 120) || 'Download ready',
+                    clean(body?.body, 240) || 'Your download is ready — tap to download it.'
+                )
+                : 0;
+            return json({ success: true, data: { sent, pushConfigured: pushEnabled() } });
+        }
+
         if (action === 'register-apple-wrapper' || action === 'deregister-apple-wrapper') {
             if (!queueEnabled()) return json({ success: false, error: 'queue redis is not configured' }, 503);
             const input = body?.wrapper ?? body ?? {};
             const checked = validateWrapperUrl(input?.url);
             if (!checked.url) return json({ success: false, error: checked.error }, 400);
+            const holder = crypto.createHash('sha256').update(token).digest('hex').slice(0, 24);
+            const existingRaw = await cmd('HGET', 'applewrappers', checked.url).catch(() => null);
+            let existing: any = null;
+            try { existing = existingRaw ? JSON.parse(String(existingRaw)) : null; } catch {}
+            if (existing?.holder && existing.holder !== holder) {
+                return json({ success: false, error: 'wrapper registration is owned by a different fleet credential' }, 409);
+            }
             if (action === 'deregister-apple-wrapper') {
                 await cmd('HDEL', 'applewrappers', checked.url);
                 return json({ success: true, data: { deregistered: true } });
@@ -113,6 +138,7 @@ export async function POST(request: NextRequest) {
                 transport: input?.transport === 'https-pinned' || input?.transport === 'https' ? input.transport : input?.transport === 'http-auth' ? 'http-auth' : 'http',
                 tlsFingerprint: String(input?.tlsFingerprint ?? '').replace(/[^A-Fa-f0-9:]/g, '').slice(0, 128) || undefined,
                 maxConcurrency: Math.max(1, Math.min(8, Number(input?.maxConcurrency ?? 1) || 1)),
+                holder,
                 registeredBy: 'fleet-api',
                 at: Date.now()
             };

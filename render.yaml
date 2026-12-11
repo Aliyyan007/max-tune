@@ -58,6 +58,19 @@ envVarGroups:
       # value into any separately deployed worker/decryptor service.
       - key: FLEET_SHARED_KEY
         generateValue: true
+      # Optional but recommended for production fleets: distinct role secrets.
+      # If either is blank the deployment falls back to FLEET_SHARED_KEY for
+      # backward compatibility. Set both when attaching external machines so a
+      # compromised decryptor cannot also bootstrap a full worker credential set.
+      - key: WORKER_SHARED_KEY
+        sync: false
+      - key: APPLE_DECRYPTOR_SHARED_KEY
+        sync: false
+      # Public origin of the main web service. Workers use it only for the
+      # authenticated completion-push relay; bootstrap workers also need it.
+      # Example: https://maxtune.example.com — no trailing slash.
+      - key: MAXTUNE_MAIN_URL
+        sync: false
       - key: WORKER_PUBLIC_URL
         value: https://max-tune-worker.onrender.com
       - key: METRICS_TOKEN
@@ -108,6 +121,12 @@ services:
       - fromGroup: maxtune-shared
       - key: NODE_VERSION
         value: "22"
+      # Free instances are 512Mi. Keep V8's heap bounded so memory pressure is
+      # collected/fails predictably instead of letting the container hit the
+      # hard cgroup limit; media bytes are streamed and most production work is
+      # intentionally outside the web process.
+      - key: NODE_OPTIONS
+        value: "--max-old-space-size=384"
 
   # free plan forbids background_worker — it runs as a web service that binds
   # $PORT with a health endpoint (also a pinger target for cold-start keep-alive)
@@ -126,6 +145,11 @@ services:
         value: generic,apple
       - key: WORKER_CONCURRENCY
         value: "3"
+      # ffmpeg/librespot/amdl are child processes outside this heap, but the
+      # worker streams artifacts and hashes files in Node. Keep the heap bounded
+      # inside the same 512Mi free-service envelope.
+      - key: NODE_OPTIONS
+        value: "--max-old-space-size=256"
       - key: GLOBAL_MAX_INFLIGHT
         value: "3"
       - key: JOB_MAX_ATTEMPTS

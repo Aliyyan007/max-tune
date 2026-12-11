@@ -906,7 +906,9 @@ export async function cacheMetaSet(objectKey: string, size: number, extra: Recor
     const flat: (string | number)[] = ['size', size, 'createdAt', Date.now()];
     for (const [k, v] of Object.entries(extra)) flat.push(k, v);
     await cmd('HSET', CACHE_META(objectKey), ...flat);
-    await cmd('EXPIRE', CACHE_META(objectKey), 30 * 24 * 3600).catch(() => {});
+    // Metadata intentionally has no TTL: cache:index already retains the object
+    // for LRU purposes, and expiring only the size half made cache:total drift
+    // upward when the same object was later re-registered.
 }
 
 // Atomically reserve the accounting entry for an object. Only the first
@@ -920,7 +922,8 @@ export async function cacheMetaReserve(objectKey: string, size: number, extra: R
     if (created) flat.push('createdAt', Date.now());
     for (const [k, v] of Object.entries(extra)) flat.push(k, v);
     if (flat.length) await cmd('HSET', key, ...flat);
-    await cmd('EXPIRE', key, 30 * 24 * 3600).catch(() => {});
+    // No TTL here either — see cacheMetaSet. The index and size metadata must
+    // share the same lifetime or cache byte accounting becomes non-monotonic.
     return created;
 }
 

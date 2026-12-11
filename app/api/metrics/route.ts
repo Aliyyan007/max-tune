@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import crypto from 'crypto';
 import { jobStats } from '@/lib/server-download';
 import { queueEnabled, queueDepths, jobCounters, cacheTotal, cmd } from '@/lib/queue';
 import { cacheEnabled } from '@/lib/download-cache';
@@ -15,10 +16,21 @@ function objectFromHash(result: any): Record<string, any> {
 
 // Aggregate operational metrics. Values are counts and timestamps only — no
 // provider tokens, job payloads, signed URLs, or user credentials are exposed.
+function bearerMatches(header: string | null, expected: string): boolean {
+    const got = /^Bearer\s+(.+)$/i.exec(header ?? '')?.[1]?.trim() ?? '';
+    if (!got || !expected) return false;
+    return crypto.timingSafeEqual(crypto.createHash('sha256').update(got).digest(), crypto.createHash('sha256').update(expected).digest());
+}
+
 export async function GET(request: NextRequest) {
     const requiredToken = process.env.METRICS_TOKEN;
-    if (requiredToken && request.headers.get('authorization') !== `Bearer ${requiredToken}`) {
-        return NextResponse.json({ success: false, error: 'unauthorized' }, { status: 401 });
+    // Operational data is closed by default. Previously an unset METRICS_TOKEN
+    // meant "no auth required", exposing fleet/queue/memory internals publicly.
+    if (!requiredToken) {
+        return NextResponse.json({ success: false, error: 'metrics token is not configured' }, { status: 503, headers: { 'Cache-Control': 'no-store' } });
+    }
+    if (!bearerMatches(request.headers.get('authorization'), requiredToken)) {
+        return NextResponse.json({ success: false, error: 'unauthorized' }, { status: 401, headers: { 'Cache-Control': 'no-store' } });
     }
     const q = queueEnabled();
     const [depths, counters, workersRaw, cacheBytes] = q

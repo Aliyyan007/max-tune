@@ -8,6 +8,7 @@
 import http from 'http';
 import https from 'https';
 import net from 'net';
+import tls from 'tls';
 import { effectiveDecryptorSecret } from './fleet-config';
 
 export type AppleWrapperEndpoint = {
@@ -116,6 +117,18 @@ export async function openWrapperProxy(endpoint: AppleWrapperEndpoint): Promise<
             res.writeHead(upres.statusCode ?? 502, filteredResponseHeaders(upres.headers));
             upres.pipe(res);
         });
+        if (isHttps && fingerprint) {
+            // Defense in depth: independently inspect the negotiated peer
+            // certificate rather than relying solely on checkServerIdentity's
+            // behavior when rejectUnauthorized is false.
+            upstream.on('socket', (socket) => {
+                if (!(socket instanceof tls.TLSSocket)) return;
+                socket.once('secureConnect', () => {
+                    const got = normalizeFp((socket.getPeerCertificate() as any)?.fingerprint256);
+                    if (!got || got !== fingerprint) upstream.destroy(new Error('Apple decryptor TLS fingerprint mismatch'));
+                });
+            });
+        }
         upstream.setTimeout(5 * 60 * 1000, () => upstream.destroy(new Error('wrapper upstream timeout')));
         upstream.on('error', () => {
             if (!res.headersSent) res.writeHead(502, { 'Content-Type': 'application/json' });

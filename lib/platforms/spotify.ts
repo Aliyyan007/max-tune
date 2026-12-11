@@ -610,7 +610,12 @@ const spotifyAdapter: PlatformAdapter = {
                     const all = flatReleases(sec).map(normPfAlbum);
                     const page = all.slice(offset, offset + limit);
                     await enrichPfAlbumDurations(page, limit);
-                    return { items: page, has_more: offset + limit < all.length || offset + limit < (sec.totalCount ?? 0) };
+                    // The pathfinder operation returns one flattened window of the
+                    // discography (currently capped at 300). `totalCount` can be
+                    // larger than the payload actually returned; trusting it made
+                    // empty pages report has_more forever and restarted the same
+                    // expensive discography query on every sentinel intersection.
+                    return { items: page, has_more: offset + limit < all.length };
                 }
             } catch {}
         }

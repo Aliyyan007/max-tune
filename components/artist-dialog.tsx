@@ -67,36 +67,41 @@ const ArtistDialog = ({ open, setOpen, artist }: { open: boolean; setOpen: (open
 
     const fetchMore = async (searchField: 'album' | 'epSingle' | 'live' | 'compilation', artistResults: QobuzArtistResults) => {
         setSearching(true);
-        const response = await axios.get(`/api/get-releases`, {
-            params: {
-                artist_id: artist.id,
-                offset: artistResults!.artist.releases[searchField]!.items.length,
-                limit: 10,
-                release_type: searchField,
-                artist_name: artist.name,
-                source: artist.source ?? 'qobuz'
-            },
-            headers: { 'Token-Country': country, ...serviceHeaders() }
-        });
-        const newReleases = [
-            ...artistResults!.artist.releases[searchField].items,
-            ...response.data.data.items.map((release: any) => (release?.source && release.source !== 'qobuz' ? release : parseArtistAlbumData(release)))
-        ];
-        setArtistResults({
-            ...artistResults!,
-            artist: {
-                ...artistResults!.artist,
-                releases: {
-                    ...artistResults!.artist.releases,
-                    [searchField]: {
-                        ...artistResults!.artist.releases[searchField],
-                        items: newReleases,
-                        has_more: response.data.data.has_more
+        try {
+            const response = await axios.get(`/api/get-releases`, {
+                params: {
+                    artist_id: artist.id,
+                    offset: artistResults!.artist.releases[searchField]!.items.length,
+                    limit: 10,
+                    release_type: searchField,
+                    artist_name: artist.name,
+                    source: artist.source ?? 'qobuz'
+                },
+                headers: { 'Token-Country': country, ...serviceHeaders() }
+            });
+            const newReleases = [
+                ...artistResults!.artist.releases[searchField].items,
+                ...response.data.data.items.map((release: any) => (release?.source && release.source !== 'qobuz' ? release : parseArtistAlbumData(release)))
+            ];
+            setArtistResults({
+                ...artistResults!,
+                artist: {
+                    ...artistResults!.artist,
+                    releases: {
+                        ...artistResults!.artist.releases,
+                        [searchField]: {
+                            ...artistResults!.artist.releases[searchField],
+                            items: newReleases,
+                            has_more: response.data.data.has_more
+                        }
                     }
                 }
-            }
-        });
-        setSearching(false);
+            });
+        } catch (e: any) {
+            toast({ title: 'Error', description: e?.response?.data?.error ?? 'Could not load more artist releases' });
+        } finally {
+            setSearching(false);
+        }
     };
 
     useEffect(() => {
@@ -214,41 +219,47 @@ const ArtistReleaseSection = ({
 
     const fetchMore = async (searchField: 'album' | 'epSingle' | 'live' | 'compilation', artistResults: QobuzArtistResults) => {
         setSearching(true);
-        const response = await axios.get(`/api/get-releases`, {
-            params: {
-                artist_id: artist.id,
-                offset: artistResults!.artist.releases[searchField]!.items.length,
-                limit: 10,
-                release_type: category.value,
-                artist_name: artist.name,
-                source: artist.source ?? 'qobuz'
-            },
-            headers: { 'Token-Country': country, ...serviceHeaders() }
-        });
-        const newReleases = [
-            ...artistResults!.artist.releases[searchField].items,
-            ...response.data.data.items.map((release: any) => (release?.source && release.source !== 'qobuz' ? release : parseArtistAlbumData(release)))
-        ];
-        setArtistResults({
-            ...artistResults!,
-            artist: {
-                ...artistResults!.artist,
-                releases: {
-                    ...artistResults!.artist.releases,
-                    [searchField]: {
-                        ...artistResults!.artist.releases[searchField],
-                        items: newReleases,
-                        has_more: response.data.data.has_more
+        try {
+            const response = await axios.get(`/api/get-releases`, {
+                params: {
+                    artist_id: artist.id,
+                    offset: artistResults!.artist.releases[searchField]!.items.length,
+                    limit: 10,
+                    release_type: category.value,
+                    artist_name: artist.name,
+                    source: artist.source ?? 'qobuz'
+                },
+                headers: { 'Token-Country': country, ...serviceHeaders() }
+            });
+            const newReleases = [
+                ...artistResults!.artist.releases[searchField].items,
+                ...response.data.data.items.map((release: any) => (release?.source && release.source !== 'qobuz' ? release : parseArtistAlbumData(release)))
+            ];
+            setArtistResults({
+                ...artistResults!,
+                artist: {
+                    ...artistResults!.artist,
+                    releases: {
+                        ...artistResults!.artist.releases,
+                        [searchField]: {
+                            ...artistResults!.artist.releases[searchField],
+                            items: newReleases,
+                            has_more: response.data.data.has_more
+                        }
                     }
                 }
-            }
-        });
-        setSearching(false);
+            });
+        } catch (e: any) {
+            toast({ title: 'Error', description: e?.response?.data?.error ?? 'Could not load more artist releases' });
+        } finally {
+            setSearching(false);
+        }
     };
 
     useEffect(() => {
-        if (isInView && !searching) fetchMore(category.value, artistResults!);
-    }, [isInView]);
+        const section = artistResults?.artist.releases[category.value];
+        if (isInView && section?.has_more && !searching) fetchMore(category.value, artistResults!);
+    }, [isInView, searching, artistResults]);
 
     const { setStatusBar } = useStatusBar();
     const { toast } = useToast();

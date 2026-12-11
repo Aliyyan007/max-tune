@@ -9,6 +9,7 @@
 // Bundled to worker.mjs via `npm run build:worker` — no runtime dependency on next.
 import http from 'http';
 import https from 'https';
+import crypto from 'crypto';
 import os from 'os';
 import fs from 'fs';
 import { pipeline } from 'stream';
@@ -157,6 +158,10 @@ function registerLiveSession(args: { id: string; file: string; dir: string; ext:
         uploadDone: false
     };
     liveSessions.set(args.id, session);
+    // Backstop cleanup independent of upload completion. A stalled object-store
+    // upload must not pin the staged directory until process exit; normal upload
+    // completion still schedules the much shorter post-publication grace period.
+    scheduleLiveCleanup(session, Math.max(1_000, session.expiresAt - Date.now() + 5_000));
     return session;
 }
 
@@ -214,6 +219,10 @@ async function handleLiveRequest(req: http.IncomingMessage, res: http.ServerResp
     }
     const session = liveSessions.get(id);
     if (!session || Date.now() >= session.expiresAt || !fs.existsSync(session.file)) {
+        // An expired unread session must not leave its staged directory behind.
+        // Active streams are never killed just because new handoffs expired;
+        // their release path performs the cleanup instead.
+        if (session && session.activeStreams === 0) destroyLiveSession(session);
         const j = await jobGet(id).catch(() => null);
         const terminal = j?.stage === 'done' || j?.stage === 'error';
         sendLiveJson(res, terminal ? 410 : 202, {
@@ -585,14 +594,13 @@ async function processClaim(claim: NonNullable<Awaited<ReturnType<typeof dequeue
         // the artifact is durable in R2 regardless.
         void (async () => {
             try {
-                const { notifyJobCompleted, pushEnabled } = await import('../lib/push-notify');
-                if (!pushEnabled()) return;
+                // Keep VAPID private material confined to the web service. The
+                // worker only relays a completion signal through the already
+                // authenticated fleet control plane; the web service verifies
+                // terminal job state before fanning anything out.
+                const { relayJobCompletionPush } = await import('../lib/fleet-config');
                 const trackName = [payload?.title, payload?.artist].filter(Boolean).join(' — ') || payload?.zipName || 'Your download';
-                await notifyJobCompleted(
-                    id,
-                    'Download ready',
-                    `${trackName} is ready — tap to download it.`
-                );
+                await relayJobCompletionPush(id, 'Download ready', `${trackName} is ready — tap to download it.`);
             } catch {}
         })();
         metrics.completed++;
@@ -669,15 +677,27 @@ const server = http.createServer(async (req, res) => {
             return;
         }
         if (url.pathname === '/metrics') {
+            const expected = (process.env.METRICS_TOKEN ?? '').trim();
+            const got = /^Bearer\s+(.+)$/i.exec(req.headers.authorization ?? '')?.[1]?.trim() ?? '';
+            const authorized = expected && got && crypto.timingSafeEqual(
+                crypto.createHash('sha256').update(got).digest(),
+                crypto.createHash('sha256').update(expected).digest()
+            );
+            if (!expected || !authorized) {
+                res.writeHead(expected ? 401 : 503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+                res.end(JSON.stringify({ ok: false, error: expected ? 'unauthorized' : 'metrics token is not configured' }));
+                return;
+            }
             const [depths, counters] = await Promise.all([queueDepths().catch(() => ({})), jobCounters().catch(() => ({}))]);
             res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
             res.end(JSON.stringify({ ok: true, worker: WORKER_ID, caps: CAPS, active, concurrency: CONCURRENCY, live: { sessions: liveSessions.size, streams: activeLiveStreams(), maxStreams: LIVE_MAX_STREAMS }, up: Math.floor(process.uptime()), metrics, queue: depths, counters }));
             return;
         }
         if (url.pathname === '/ready') {
-            const ok = queueEnabled() && QUEUES.length > 0 && !stopping;
+            const artifactsOk = cacheEnabled() || process.env.NODE_ENV !== 'production' || process.env.ALLOW_INLINE_RESULTS === '1';
+            const ok = queueEnabled() && QUEUES.length > 0 && artifactsOk && !stopping;
             res.writeHead(ok ? 200 : 503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-            res.end(JSON.stringify({ ok, queueEnabled: queueEnabled(), queues: QUEUES, redisPool: upstashPoolStatus(), cache: cacheEnabled() ? 'r2' : 'inline-dev' }));
+            res.end(JSON.stringify({ ok, queueEnabled: queueEnabled(), queues: QUEUES, redisPool: upstashPoolStatus(), cache: cacheEnabled() ? 'r2' : 'inline-dev', artifactsOk }));
             return;
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });

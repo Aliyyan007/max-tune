@@ -65,26 +65,48 @@ const fmtETA = (seconds: number) => {
 };
 const activeTrackDownloads = new Set<string>();
 
+// Account-tier evidence changes slowly (the server itself caches expensive
+// probes for an hour). Keep a short browser-side snapshot too — otherwise every
+// download click can wait up to five seconds on the same public status endpoint.
+const ACCOUNT_STATUS_CLIENT_TTL_MS = 60_000;
+let accountStatusSnapshot: { at: number; data: any } | null = null;
+let accountStatusPending: Promise<any> | null = null;
+async function accountStatusData(): Promise<any> {
+    if (accountStatusSnapshot && Date.now() - accountStatusSnapshot.at < ACCOUNT_STATUS_CLIENT_TTL_MS) return accountStatusSnapshot.data;
+    if (accountStatusPending) return accountStatusPending;
+    accountStatusPending = (async () => {
+        let data: any = null;
+        try {
+            const res = await axios.get('/api/account-status', { timeout: 5000 });
+            data = res.data?.data ?? null;
+        } catch {
+            // Negative-cache briefly as well: a down/status-slow endpoint must not
+            // serialize every download click behind repeated five-second timeouts.
+            data = null;
+        }
+        accountStatusSnapshot = { at: Date.now(), data };
+        accountStatusPending = null;
+        return data;
+    })();
+    return accountStatusPending;
+}
+
 /** Confirm before knowingly producing degraded audio from a pool whose evidence
  * is free/limited. Unknown tiers do not trigger this — providers often hide plan
  * details, and crying wolf on every first download would be worse UX. */
 async function confirmLimitedPlatformIfNeeded(source: string, title: string): Promise<boolean> {
     const platform = source.split('-')[0];
     if (isLimitedDownloadWarningSuppressed(platform)) return true;
-    try {
-        const res = await axios.get('/api/account-status', { timeout: 5000 });
-        const status = res.data?.data?.platforms?.[platform];
-        const limited = !!status && (status.freeOnlyEvidence || status.state === 'limited');
-        if (!limited) return true;
-        return await confirmLimitedDownload({
-            platform,
-            platformLabel: status.label ?? platform,
-            title,
-            deezer: platform === 'deezer'
-        });
-    } catch {
-        return true;
-    }
+    const data = await accountStatusData();
+    const status = data?.platforms?.[platform];
+    const limited = !!status && (status.freeOnlyEvidence || status.state === 'limited');
+    if (!limited) return true;
+    return await confirmLimitedDownload({
+        platform,
+        platformLabel: status.label ?? platform,
+        title,
+        deezer: platform === 'deezer'
+    });
 }
 
 // Poll /api/job-status while the server produces the file so the status bar
@@ -471,38 +493,44 @@ export async function resumePendingDownload(
 // fetch the full album so tags (genre/label/upc/date) are complete.
 // Memoized per album id — N tracks from one album used to fire N sequential calls
 // before each job was even created.
-const albumEnrichP = new Map<string, Promise<void>>();
+const albumEnrichP = new Map<string, Promise<any | null>>();
 async function enrichAlbum(result: QobuzTrack, country: string | undefined, signal?: AbortSignal) {
     const album = result.album;
-    if (!album || album.full || sourceOf(result) === 'qobuz' || !album.id) return;
-    const key = `${sourceOf(result)}:${album.id}`;
+    const source = sourceOf(result);
+    if (!album || album.full || source === 'qobuz' || !album.id) return;
+    const key = `${source}:${country ?? ''}:${album.id}`;
     let p = albumEnrichP.get(key);
     if (!p) {
         p = (async () => {
             try {
                 const res = await axios.get('/api/get-album', {
-                    params: { album_id: album.id, source: sourceOf(result) },
+                    params: { album_id: album.id, source },
                     headers: { 'Token-Country': country, ...serviceHeaders() },
                     timeout: 2500,
                     signal
                 });
-                const full = res.data?.data;
-                if (full) {
-                    album.genre = full.genre ?? album.genre;
-                    album.label = full.label ?? album.label;
-                    album.upc = full.upc ?? album.upc;
-                    album.release_date_original = full.release_date_original || album.release_date_original;
-                    album.released_at = full.released_at || album.released_at;
-                    album.artists = full.artists?.length ? full.artists : album.artists;
-                    if (full.image?.large) album.image = full.image;
-                    album.full = true;
-                }
-            } catch {}
+                return res.data?.data ?? null;
+            } catch {
+                return null;
+            }
         })();
         albumEnrichP.set(key, p);
         if (albumEnrichP.size > 100) albumEnrichP.delete(albumEnrichP.keys().next().value!);
     }
-    await p;
+    const full = await p;
+    if (!full) return;
+    // The shared promise fetches once per album id, but every caller owns a
+    // different sparse album object. Apply the result to THIS caller's object —
+    // previously only the first caller's object was mutated, so later jobs
+    // silently kept empty genre/UPC/date tags.
+    album.genre = full.genre ?? album.genre;
+    album.label = full.label ?? album.label;
+    album.upc = full.upc ?? album.upc;
+    album.release_date_original = full.release_date_original || album.release_date_original;
+    album.released_at = full.released_at || album.released_at;
+    album.artists = full.artists?.length ? full.artists : album.artists;
+    if (full.image?.large) album.image = full.image;
+    album.full = true;
 }
 
 export const createDownloadJob = async (

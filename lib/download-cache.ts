@@ -348,7 +348,13 @@ async function registerAndPrune(objectKey: string, size: number, sha256Hex?: str
         const victims = await cacheOldest(Math.min(50, Math.ceil((total - CACHE_MAX_BYTES) / (30 * 1024 * 1024))));
         for (const k of victims) {
             if (k === objectKey) continue;
-            const victimSize = await cacheMetaGet(k);
+            let victimSize = await cacheMetaGet(k);
+            if (!victimSize) {
+                // Older deployments expired metadata independently of the LRU
+                // index. Recover the real object size before deleting so the
+                // byte budget is corrected instead of drifting upward forever.
+                victimSize = (await objectHead(k).catch(() => null))?.size ?? 0;
+            }
             try {
                 await objectDelete(k);
             } catch {

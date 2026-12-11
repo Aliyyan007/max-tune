@@ -32,7 +32,19 @@ if (build.status !== 0) {
     process.exit(1);
 }
 
-// 2. Copy the artifact + the runtime files the bundle does not contain.
+// 2. Verify every esbuild external is actually installable in the slim runtime
+// package. A typo in --external otherwise survives the build and only explodes
+// when the deployed worker first imports the missing module.
+const externals = ['ffmpeg-static', 'sharp'];
+const targetPkg = JSON.parse(fs.readFileSync(path.join(target, 'package.json'), 'utf8'));
+for (const name of externals) {
+    if (!targetPkg.dependencies?.[name] && !targetPkg.optionalDependencies?.[name]) {
+        console.error(`[sync] worker external ${name} is missing from worker-standalone/package.json — nothing copied`);
+        process.exit(1);
+    }
+}
+
+// 3. Copy the artifact + the runtime files the bundle does not contain.
 const copies = [
     ['worker.mjs', 'worker.mjs'],
     ['tools/provision-worker.sh', 'tools/provision-worker.sh'],
@@ -53,10 +65,12 @@ for (const [from, to] of copies) {
     copied++;
 }
 
-// 3. Stamp the bundle with build provenance so production mysteries are
+// 4. Stamp the bundle with build provenance so production mysteries are
 // solvable later ("which version is that worker running?").
+const git = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: root, encoding: 'utf8' });
 const stamp = {
     builtAt: new Date().toISOString(),
+    gitCommit: git.status === 0 ? git.stdout.trim() : null,
     sizeBytes: fs.statSync(path.join(root, 'worker.mjs')).size
 };
 fs.writeFileSync(path.join(target, 'BUILD-STAMP.json'), JSON.stringify(stamp, null, 2) + '\n');
