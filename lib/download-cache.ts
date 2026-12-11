@@ -98,13 +98,17 @@ function stableNormalize(v: any): any {
     return out;
 }
 
-// Cache identity is the *output recipe*, not merely provider+track+codec. Tags,
-// artwork, bitrate and container choices all change bytes and therefore must
-// change the key. Filename/country do not participate. User-supplied audio
-// credentials do participate as an opaque scope hash: an artifact produced with
-// one person's entitlement must not become a cache hit for a different user.
-// Jobs using the deployment's shared credential pool intentionally share the
-// pool-scoped cache.
+// Cache identity is the *operator-controlled output recipe*, not the mutable
+// provider metadata snapshot. Codec/bitrate/artwork-processing choices change
+// bytes and therefore remain part of the key. Provider facts such as label,
+// UPC, copyright, artwork URL and exact display strings do NOT: search rows are
+// intentionally light at first and enriched later, so including those fields
+// made the same recording mint a new cache key merely because the second click
+// carried more complete metadata. Filename/country do not participate either.
+// User-supplied audio credentials participate as an opaque scope hash: an
+// artifact produced with one person's entitlement must not become a cache hit
+// for a different user. Jobs using the deployment's shared credential pool
+// intentionally share the pool-scoped cache.
 function credentialScope(source: string, tokens?: Record<string, string>): string {
     const t = tokens ?? {};
     let material = '';
@@ -146,10 +150,32 @@ export function cacheKeyFor(spec: {
 }): string {
     const appleEpoch = spec.source.startsWith('apple');
     const recipe = stableNormalize({
-        // Apple epoch 7: metadata-aware rendition selection + the repaired
-        // amdl v0.1.4 binary can produce true ALAC for recordings whose older
-        // ladder cached honest but lower-quality AAC fallbacks. Cache is an
-        // optimization, never a reason to freeze a track at degraded quality.
+        // v8: stable provider-independent metadata identity. v7 and earlier
+        // accidentally treated enrichment completeness as part of the recipe,
+        // so repeat clicks could re-produce the exact same recording when the
+        // UI had learned label/UPC/artwork fields in the meantime.
+        v: spec.source === 'qobuz' ? 8 : appleEpoch ? 8 : 8,
+        source: spec.source,
+        credentialScope: credentialScope(spec.source, spec.tokens),
+        id: String(spec.id),
+        codec: spec.codec ?? 'SOURCE',
+        quality: spec.quality ?? '27',
+        bitrate: spec.bitrate,
+        applyMeta: spec.applyMeta !== false,
+        albumArtSize: spec.albumArtSize,
+        albumArtQuality: spec.albumArtQuality
+    });
+    const digest = sha256(JSON.stringify(recipe)).slice(0, 32);
+    return `t/v3/${spec.source}/${spec.id}/${digest}`;
+}
+
+/** Pre-v8 cache identity. Retained read-only as a compatibility fallback so
+ * artifacts published before the metadata-stability fix can still be served
+ * when the incoming metadata snapshot happens to match exactly. New writes
+ * always use cacheKeyFor's stable recipe. */
+export function legacyCacheKeyFor(spec: Parameters<typeof cacheKeyFor>[0]): string {
+    const appleEpoch = spec.source.startsWith('apple');
+    const recipe = stableNormalize({
         v: spec.source === 'qobuz' ? 5 : appleEpoch ? 7 : 4,
         source: spec.source,
         credentialScope: credentialScope(spec.source, spec.tokens),

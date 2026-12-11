@@ -181,7 +181,7 @@ async function catalogHeaders(): Promise<Record<string, string>> {
 export async function tidalDeviceStart(): Promise<{ deviceCode: string; userCode: string; verificationUrl: string; expiresIn: number; interval: number }> {
     const res = await axios.post(
         'https://auth.tidal.com/v1/oauth2/device_authorization',
-        new URLSearchParams({ client_id: TIDAL_OAUTH_CLIENT.id, scope: 'r_usr w_usr' }),
+        new URLSearchParams({ client_id: TIDAL_OAUTH_CLIENT.id, scope: 'r_usr w_usr w_sub' }),
         { headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, timeout: 15000 }
     );
     const d = res.data ?? {};
@@ -204,6 +204,7 @@ export async function tidalDevicePoll(deviceCode: string): Promise<{ status: str
                 device_code: deviceCode,
                 client_id: TIDAL_OAUTH_CLIENT.id,
                 client_secret: TIDAL_OAUTH_CLIENT.secret,
+                scope: 'r_usr w_usr w_sub',
             }),
             { headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, timeout: 15000 }
         );
@@ -332,7 +333,9 @@ export async function refreshTidalToken(): Promise<string | null> {
                     refresh_token: refreshToken,
                     client_id: TIDAL_OAUTH_CLIENT.id,
                     client_secret: TIDAL_OAUTH_CLIENT.secret,
-                    scope: 'r_usr w_usr',
+                    // Refresh grants inherit the original device-link scopes.
+                    // Re-sending scope here is unnecessary and some Tidal auth
+                    // deployments reject mismatched/legacy scope combinations.
                 }),
                 { headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, timeout: 20000 }
             );
@@ -340,8 +343,28 @@ export async function refreshTidalToken(): Promise<string | null> {
             if (!access_token) return null;
             badTokens.delete(access_token);
             tidalSessionStore({ access_token, refresh_token: newRefresh ?? refreshToken, expires_at: String(Date.now() + (expires_in ?? 0) * 1000) });
+            try {
+                import('../queue').then((q) => q.kvSet('setting:tidalRefreshError', ''));
+            } catch {}
             return String(access_token);
-        } catch {
+        } catch (e: any) {
+            // OAuth refresh tokens are bound to the exact client that issued
+            // them. A Bearer/refresh pair copied out of the Tidal web player or
+            // another downloader therefore cannot be renewed with Max Tune's
+            // device-link client, even though both tokens look structurally
+            // valid. Persist a credential-free diagnostic so the user-facing
+            // error says that instead of collapsing into a generic expiry.
+            const oauthError = String(e?.response?.data?.error ?? '');
+            if (oauthError === 'invalid_client' || oauthError === 'invalid_grant') {
+                const message =
+                    oauthError === 'invalid_client'
+                        ? 'the stored Tidal refresh token was issued to a different OAuth client (for example a manually copied browser token); reconnect once through Admin → Connect Tidal'
+                        : 'the stored Tidal refresh token is no longer valid; reconnect once through Admin → Connect Tidal';
+                try {
+                    const q = await import('../queue');
+                    await q.kvSet('setting:tidalRefreshError', message);
+                } catch {}
+            }
             return null;
         } finally {
             await releaseTidalRefreshLock();
@@ -445,10 +468,11 @@ export async function getTidalSession(ctx: RequestContext): Promise<{ countryCod
             // refresh produced a token the sessions endpoint rejected — fall through
         }
     }
+    const refreshError = await getSettingShared('tidalRefreshError').catch(() => undefined);
     if (expired) {
-        throw new Error('Tidal token expired — reconnect via the admin panel (double-click the corner dot) → Connect Tidal, or paste a fresh Bearer');
+        throw new Error(refreshError ? `Tidal token expired — ${refreshError}` : 'Tidal token expired — reconnect via the admin panel (double-click the corner dot) → Connect Tidal, or paste a fresh Bearer');
     }
-    throw new Error('Tidal returned no usable session — add a Bearer token in the admin panel (double-click the corner dot)');
+    throw new Error(refreshError ? `Tidal returned no usable session — ${refreshError}` : 'Tidal returned no usable session — add a Bearer token in the admin panel (double-click the corner dot)');
 }
 
 export async function resolveTidalTrack(trackId: string, quality: QualityId, ctx: RequestContext) {

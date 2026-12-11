@@ -3,33 +3,13 @@
 import React from 'react';
 import { Button } from './ui/button';
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger } from './ui/dialog';
-import { HeartIcon, ExternalLinkIcon } from 'lucide-react';
+import { HeartIcon, ExternalLinkIcon, HandHeartIcon, MessagesSquareIcon } from 'lucide-react';
 import { FaDiscord } from '@react-icons/all-files/fa/FaDiscord';
 import { FaGithub } from '@react-icons/all-files/fa/FaGithub';
 
 const PATREON_URL = 'https://www.patreon.com/cw/Aliyyan/membership';
 const GITHUB_URL = 'https://github.com/Aliyyan007/max-tune';
 const DISCORD_URL = 'https://discord.com/invite/PJrjmmhHBe';
-
-// Patreon's 2023 logomark, inlined so it inherits the button color cleanly.
-function PatreonMark({ className }: { className?: string }) {
-    return (
-        <svg viewBox='0 0 1080 1080' fill='currentColor' aria-hidden='true' className={className}>
-            <path d='M1033.05,324.45c-0.19-137.9-107.59-250.92-233.6-291.7c-156.48-50.64-362.86-43.3-512.28,27.2C106.07,145.41,49.18,332.61,47.06,519.31c-1.74,153.5,13.58,557.79,241.62,560.67c169.44,2.15,194.67-216.18,273.07-321.33c55.78-74.81,127.6-95.94,216.01-117.82C929.71,603.22,1033.27,483.3,1033.05,324.45z' />
-        </svg>
-    );
-}
-
-function CommunitySourceMark() {
-    return (
-        <span className='relative inline-flex size-4 items-center justify-center'>
-            <FaGithub className='size-4' />
-            <span className='absolute -bottom-1 -right-1 flex size-3 items-center justify-center rounded-full bg-background ring-1 ring-border'>
-                <FaDiscord className='size-2 text-[#5865F2]' />
-            </span>
-        </span>
-    );
-}
 
 export default function SiteActions() {
     return (
@@ -42,13 +22,13 @@ export default function SiteActions() {
                 className='h-9 w-9 rounded-full border-[#FF424D]/20 bg-[#FF424D] px-0 text-white shadow-sm hover:bg-[#f23843] hover:text-white'
             >
                 <a href={PATREON_URL} target='_blank' rel='noopener noreferrer' aria-label='Support Max Tune on Patreon' className='flex items-center justify-center'>
-                    <PatreonMark className='size-4' />
+                    <HandHeartIcon className='size-4' />
                 </a>
             </Button>
             <Dialog>
                 <DialogTrigger asChild>
                     <Button variant='outline' size='icon' title='Community and source code' aria-label='Community and source code' className='h-9 w-9 rounded-full bg-background/70 backdrop-blur-sm'>
-                        <CommunitySourceMark />
+                        <MessagesSquareIcon className='size-4' />
                     </Button>
                 </DialogTrigger>
                 <DialogContent className='max-w-md'>

@@ -477,7 +477,7 @@ const AdminPanel = () => {
                                 onSave={(v) => mutate(() => adminCall(authed!, 'set-setting', { key: 'tidalRefreshToken', value: v }))}
                             />
                             <p className='text-[10px] text-muted-foreground'>
-                                Only if Connect is blocked — paste a raw refresh token here and access tokens still re-mint on expiry.
+                                Advanced fallback only. The token must have been issued to Max Tune&apos;s device-link OAuth client; tokens copied from the Tidal web player or other apps are client-bound and cannot be renewed. Prefer Connect Tidal.
                             </p>
                         </div>
                         <Separator />

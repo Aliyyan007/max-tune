@@ -6,7 +6,7 @@ import crypto from 'crypto';
 import { apiError } from '@/lib/platforms';
 import { createJob, claimJob, streamTaggedTrack, setProgress, stagedFileFor, registerStaged, artifactFilename } from '@/lib/server-download';
 import { queueEnabled, enqueueJob, jobGet, jobSet, jobExpire, publicJobView, cmd, queuePosition, queueCapacitySnapshot } from '@/lib/queue';
-import { cacheEnabled, cacheGet, presignGet, cacheKeyFor, cacheForget } from '@/lib/download-cache';
+import { cacheEnabled, cacheGet, presignGet, cacheKeyFor, legacyCacheKeyFor, cacheForget } from '@/lib/download-cache';
 import { parseDownloadSpec } from '@/lib/download-spec';
 import { rateLimit, clientIp } from '@/lib/rate-limit';
 import { liveUrlForJob, liveUrlForJobRouted, probeLiveArtifact } from '@/lib/live-download';
@@ -72,7 +72,12 @@ export async function POST(request: NextRequest) {
                 // job-scoped because a later entitled account must be allowed
                 // to re-resolve the full recording instead of hitting a stale
                 // free-tier artifact.
-                const hit = await cacheGet(cacheKeyFor(spec)).catch(() => null);
+                let hit = await cacheGet(cacheKeyFor(spec)).catch(() => null);
+                // Read-only compatibility with pre-v8 objects. Those keys mixed
+                // enrichment-dependent provider metadata into the recipe; new
+                // writes use the stable key above, but exact legacy hits are
+                // still better than discarding already-valid artifacts.
+                if (!hit) hit = await cacheGet(legacyCacheKeyFor(spec)).catch(() => null);
                 if (hit) {
                     // Defense in depth: even in the full-track namespace a
                     // legacy preview object (written job-scoped before previews

@@ -304,8 +304,13 @@ development (only while it is on).
   in the serving wrapper's storefront (itunes `country=<region>`) — still the
   same platform, never another provider's audio.
 - **Tidal** may similarly serve its own anonymous/web preview when full-track
-  entitlement is absent. **Amazon** free-tier tokens surface the platform's own
-  eligibility/entitlement error — honest failure, not a bug.
+  entitlement is absent. OAuth refresh tokens are client-bound: manually copied
+  web-player/other-app refresh tokens cannot be renewed with Max Tune's
+  device-link client (`invalid_client` is diagnostic, not a transient outage).
+  Use Admin → Connect Tidal so the access and refresh tokens are issued to the
+  same client; the device flow requests `r_usr w_usr w_sub`, and refresh grants
+  inherit scope rather than re-sending it. **Amazon** free-tier tokens surface
+  the platform's own eligibility/entitlement error — honest failure, not a bug.
 
 ## Normalization pitfalls (hard-won)
 
@@ -349,12 +354,17 @@ development (only while it is on).
   `lib/album-zip-produce.ts` as valid store-only ZIPs on disk. Python
   `zipfile.testzip()` validation passed locally; keep CRC/central-directory
   validation before publishing.
-- R2 cache keys are output recipes (`cacheKeyFor`/`zipCacheKeyFor`), not just
-  provider+id+codec. Tagging, artwork, bitrate, and metadata choices are part
-  of the identity. Raw credentials must never appear in keys; request-supplied
-  audio credentials contribute only an opaque credential-scope hash so one
-  user's entitled artifact cannot become another user's cache hit. Pool/env
-  credential jobs intentionally share the pool-scoped cache.
+- R2 cache keys are stable output recipes (`cacheKeyFor`/`zipCacheKeyFor`), not just
+  provider+id+codec. User/operator-controlled output choices (codec, bitrate,
+  metadata enabled, artwork processing) are part of the identity, but mutable
+  provider metadata snapshots are not: light search rows are enriched later, and
+  treating label/UPC/artwork/display strings as identity made the same recording
+  miss cache merely because the second request carried fuller metadata. New track
+  writes use v8 stable recipes; `legacyCacheKeyFor` remains a read-only fallback
+  for exact pre-v8 artifacts. Raw credentials must never appear in keys;
+  request-supplied audio credentials contribute only an opaque credential-scope
+  hash so one user's entitled artifact cannot become another user's cache hit.
+  Pool/env credential jobs intentionally share the pool-scoped cache.
 - Track and album-zip POSTs reserve Redis dedupe keys derived from those output
   recipes for the job-state lifetime; duplicate browser/client submissions attach
   to the existing job instead of occupying another queue slot. `GLOBAL_MAX_INFLIGHT`
