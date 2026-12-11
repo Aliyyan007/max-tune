@@ -104,16 +104,11 @@ const SearchView = () => {
                 })
                 .then((response) => {
                     if (response.status === 200) {
-                        response.data.data[searchField].items.length = Math.max(
-                            response.data.data[searchField].items.length,
-                            Math.min(response.data.data[searchField].limit, response.data.data[searchField].total - response.data.data[searchField].offset)
-                        );
-                        response.data.data[searchField].items.fill(null, response.data.data[searchField].items.length);
                         const newResults = {
                             ...results!,
                             [searchField]: {
                                 ...results![searchField],
-                                items: [...results![searchField].items, ...response.data.data[searchField].items]
+                                items: [...results![searchField].items, ...response.data.data[searchField].items].filter(Boolean)
                             }
                         };
                         setLoading(false);
@@ -135,16 +130,11 @@ const SearchView = () => {
                         }
                     };
                     filterData.map((filter) => {
-                        response.data.data[filter.value].items.length = Math.max(
-                            response.data.data[filter.value].items.length,
-                            Math.min(response.data.data[filter.value].limit, response.data.data[filter.value].total - response.data.data[filter.value].offset)
-                        );
-                        response.data.data[filter.value].items.fill(null, response.data.data[filter.value].items.length);
                         newResults = {
                             ...newResults,
                             [filter.value]: {
                                 ...results![filter.value as QobuzSearchFilters],
-                                items: [...results![filter.value as QobuzSearchFilters].items, ...response.data.data[filter.value].items]
+                                items: [...results![filter.value as QobuzSearchFilters].items, ...response.data.data[filter.value].items].filter(Boolean)
                             }
                         };
                     });

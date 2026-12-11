@@ -791,7 +791,7 @@ export async function deferJobForCapacity(
     error: string,
     delayMs: number,
     token: string,
-    maxDefers = Math.max(1, Number(process.env.ACCOUNT_CAPACITY_MAX_DEFERS ?? 80) || 80)
+    maxDefers = Math.max(1, Number(process.env.ACCOUNT_CAPACITY_MAX_DEFERS ?? 240) || 240)
 ): Promise<CapacityDeferResult> {
     const now = Date.now();
     const wrote = Number(await evalScript(
