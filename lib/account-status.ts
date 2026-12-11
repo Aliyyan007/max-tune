@@ -10,8 +10,9 @@ import fs from 'fs';
 import path from 'path';
 import axios from 'axios';
 import { createHash } from 'crypto';
-import { admin, annotateToken, downloadTokenPlan } from './token-pool';
+import { admin, annotateToken, downloadTokenPlan, hydrateTokenPoolFromRedis } from './token-pool';
 import { kvGet, queueEnabled } from './queue';
+import { getAccountEvidence, hydrateAccountEvidence, noteAccountEvidence, SPOTIFY_VIRTUAL_ACCOUNT, type AccountEvidence } from './account-evidence';
 
 export type AccountStatusState = 'none' | 'free' | 'pro' | 'mixed' | 'unknown' | 'limited' | 'invalid';
 
@@ -44,27 +45,26 @@ const PLATFORMS = [
 
 let cache: { at: number; data: Record<string, PlatformAccountStatus> } | null = null;
 let refreshing: Promise<Record<string, PlatformAccountStatus>> | null = null;
+let lastSummaryBuild = 0;
+let lastPoolHydrate = 0;
 
-type StatusEvidence = {
-    region?: string;
-    tier?: 'unknown' | 'free' | 'premium';
-    fullAudio?: 'unknown' | 'capable' | 'blocked';
-    invalid?: boolean;
-};
+async function hydratePoolForStatus(): Promise<void> {
+    // Redis is shared fleet infrastructure with finite request quota. Public
+    // responses are already browser-cacheable for a minute, so do not turn
+    // every status poll into another pool hydration command.
+    if (Date.now() - lastPoolHydrate < 60_000) return;
+    lastPoolHydrate = Date.now();
+    await hydrateTokenPoolFromRedis().catch(() => false);
+}
 
-// Process-local evidence for environment-provided accounts. Pool entries can
-// persist annotations, but immutable env credentials are not copied into the
-// mutable pool merely for display; that would make old credentials survive
-// after the operator rotates the env var. Hourly probes refresh this overlay.
-const runtimeEvidence = ((globalThis as any).__accountStatusEvidence ??= new Map<string, StatusEvidence>()) as Map<string, StatusEvidence>;
+type StatusEvidence = AccountEvidence;
 
 function noteStatusEvidence(platform: string, token: string, meta: StatusEvidence) {
-    const key = `${platform}:${token}`;
-    runtimeEvidence.set(key, { ...runtimeEvidence.get(key), ...meta });
+    noteAccountEvidence(platform, token, meta);
 }
 
 function statusEvidence(platform: string, token: string): StatusEvidence | undefined {
-    return runtimeEvidence.get(`${platform}:${token}`);
+    return getAccountEvidence(platform, token);
 }
 
 function noteAuthFailureEvidence(platform: string, token: string, error: any) {
@@ -221,11 +221,15 @@ function parseJsonObject(raw: string | null | undefined): any | null {
     }
 }
 
-const SPOTIFY_VIRTUAL_ACCOUNT = '__connected_oauth_session__';
-
 async function probeSpotifyEvidence(redisOAuth: string | null): Promise<string | null> {
     try {
         const materials: any[] = [];
+        // Render/production operators commonly provide the connected session as
+        // SPOTIFY_SESSION_JSON rather than a data/spotify-oauth-*.json file.
+        // Treat it as probe material too; otherwise the session is shown as a
+        // permanently unverified virtual account even when it is healthy.
+        const envParsed = parseJsonObject(process.env.SPOTIFY_SESSION_JSON);
+        if (envParsed) materials.push(envParsed);
         const redisParsed = parseJsonObject(redisOAuth);
         if (redisParsed) materials.push(redisParsed);
         const dataDir = path.join(process.cwd(), 'data');
@@ -268,7 +272,7 @@ async function probeSpotifyEvidence(redisOAuth: string | null): Promise<string |
     }
 }
 
-function buildStatuses(redisSpotifySession: string | null): Record<string, PlatformAccountStatus> {
+async function buildStatuses(redisSpotifySession: string | null): Promise<Record<string, PlatformAccountStatus>> {
     const pool = admin.list();
     const dataDir = path.join(process.cwd(), 'data');
     let files: string[] = [];
@@ -287,6 +291,11 @@ function buildStatuses(redisSpotifySession: string | null): Record<string, Platf
         const plan = downloadTokenPlan(platform, envVar);
         const entryByToken = new Map(activeEntries.map((e) => [e.token, e]));
         const candidates = platform === 'spotify' ? [] : plan.candidates;
+        await hydrateAccountEvidence(
+            platform === 'spotify'
+                ? [{ platform, token: SPOTIFY_VIRTUAL_ACCOUNT }]
+                : candidates.map((candidate) => ({ platform, token: candidate.token }))
+        );
         let activeAccounts = 0;
         let invalid = 0;
         let premium = 0;
@@ -324,6 +333,8 @@ function buildStatuses(redisSpotifySession: string | null): Record<string, Platf
             if (sessionEvidence?.tier === 'premium') premium++;
             else if (sessionEvidence?.tier === 'free') free++;
             else unknown++;
+            if (sessionEvidence?.fullAudio === 'capable') fullCapable++;
+            else if (sessionEvidence?.fullAudio === 'blocked') fullBlocked++;
             if (sessionEvidence?.region) regions.push(sessionEvidence.region);
         }
         // Amazon's complete mobile session export may exist even when the simple
@@ -383,12 +394,30 @@ function buildStatuses(redisSpotifySession: string | null): Record<string, Platf
  * never return or expose credentials. `force` is used only by trusted server
  * code/tests; public clients receive the shared cache. */
 export async function accountStatusSnapshot(force = false): Promise<{ generatedAt: number; cacheTtlMs: number; platforms: Record<string, PlatformAccountStatus>; probes: string[] }> {
+    // Render disks are private/ephemeral. The worker mirrors pool annotations
+    // and admin additions through Redis; without hydrating here the public web
+    // process can forget verified accounts after a restart and report them as
+    // unknown even though downloads are using them successfully.
+    await hydratePoolForStatus();
+
     if (!force && cache && Date.now() - cache.at < HOUR_MS) {
-        return { generatedAt: cache.at, cacheTtlMs: HOUR_MS, platforms: cache.data, probes: [] };
+        // Expensive provider probes remain hourly, but worker-learned evidence
+        // is cheap shared Redis state. Rebuild at most once a minute so a
+        // successful download is reflected quickly without letting status
+        // polls amplify Redis usage.
+        if (Date.now() - lastSummaryBuild < 60_000) {
+            return { generatedAt: cache.at, cacheTtlMs: HOUR_MS, platforms: cache.data, probes: [] };
+        }
+        const redisSpotifySession = queueEnabled() ? await kvGet('session:spotify').catch(() => null) : null;
+        const data = await buildStatuses(redisSpotifySession).catch(() => cache!.data);
+        lastSummaryBuild = Date.now();
+        cache = { at: cache.at, data };
+        return { generatedAt: cache.at, cacheTtlMs: HOUR_MS, platforms: data, probes: [] };
     }
 
     const redisSpotifySession = queueEnabled() ? await kvGet('session:spotify').catch(() => null) : null;
     const redisSpotifyOAuth = queueEnabled() ? await kvGet('session:spotify-oauth').catch(() => null) : null;
+
     refreshing ??= (async () => {
         const probeResults = await Promise.allSettled([
             probeQobuzEvidence(),
@@ -398,11 +427,11 @@ export async function accountStatusSnapshot(force = false): Promise<{ generatedA
             probeSpotifyEvidence(redisSpotifyOAuth)
         ]);
         lastProbeNotes = probeResults.map((r) => (r.status === 'fulfilled' ? r.value : null)).filter((v): v is string => !!v);
-        const data = buildStatuses(redisSpotifySession);
+        const data = await buildStatuses(redisSpotifySession);
         cache = { at: Date.now(), data };
         return data;
     })()
-        .catch(() => cache?.data ?? buildStatuses(redisSpotifySession))
+        .catch(async () => cache?.data ?? (await buildStatuses(redisSpotifySession)))
         .finally(() => {
             refreshing = null;
         });
@@ -422,7 +451,7 @@ export async function accountStatusSnapshot(force = false): Promise<{ generatedA
     const completed = await Promise.race([refreshing.then(() => true), new Promise<false>((resolve) => setTimeout(() => resolve(false), 3500))]);
     const finishedCache = cache as { at: number; data: Record<string, PlatformAccountStatus> } | null;
     if (completed && finishedCache) return { generatedAt: finishedCache.at, cacheTtlMs: HOUR_MS, platforms: finishedCache.data, probes: probeResultNotes() };
-    return { generatedAt: 0, cacheTtlMs: HOUR_MS, platforms: buildStatuses(redisSpotifySession), probes: [] };
+    return { generatedAt: 0, cacheTtlMs: HOUR_MS, platforms: await buildStatuses(redisSpotifySession), probes: [] };
 }
 
 // Probe notes are diagnostic only and deliberately not part of the public payload.

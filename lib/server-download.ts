@@ -42,6 +42,7 @@ import { jobSet, queueEnabled } from './queue';
 import { amazonSegmentRanges } from './amazon-ranges';
 import { rmrfSafe } from './temp-cleanup';
 import { scanFileDecode as scanFileDecodeShared, type DecodeScanVerdict } from './audio-decode-validation';
+import { noteAccountEvidence, SPOTIFY_VIRTUAL_ACCOUNT } from './account-evidence';
 
 export interface DownloadSpec {
     source: PlatformSource | 'apple-preview' | 'spotify-native' | 'apple-native' | 'amazon-native';
@@ -957,6 +958,9 @@ async function rawProduceAccountAware(source: string, trackId: string, spec: Dow
             if (acquired.status !== 'acquired') throw new AccountCapacityError('Spotify connected OAuth/native session', accountCapacityPollMs(acquired.retryAfterMs));
             try {
                 const upstream = await rawProduce(source, trackId, spec, ctx, signal, onProgress);
+                if (!upstream.isPreview && !looksLikePreview(upstream, spec)) {
+                    noteAccountEvidence('spotify', SPOTIFY_VIRTUAL_ACCOUNT, { fullAudio: 'capable', invalid: false });
+                }
                 if (!upstream.stream) {
                     await acquired.lease.release().catch(() => false);
                     return upstream;
@@ -1080,11 +1084,18 @@ async function rawProduceAccountAware(source: string, trackId: string, spec: Dow
                 else discardUpstream(upstream);
                 const message = `${rotation.label} returned only a preview-length asset for this account`;
                 failures.push({ kind: 'entitlement', message });
+                noteAccountEvidence(poolPlatform, candidate.token, { fullAudio: 'blocked' });
                 if (candidate.origin === 'pool') reportDownloadFailure(poolPlatform, candidate.token, 'entitlement', message);
                 await noteAccountFailure({ platform: poolPlatform, token: candidate.token, kind: 'entitlement', message, label: candidate.label, origin: candidate.origin }).catch(() => {});
                 continue;
             }
-            if (!previewOnly && candidate.origin === 'pool') reportDownloadSuccess(poolPlatform, candidate.token);
+            if (!previewOnly) {
+                // Env credentials are legitimate playback accounts too. Their
+                // capability evidence must be shared even though immutable env
+                // credentials are intentionally not copied into the mutable pool.
+                noteAccountEvidence(poolPlatform, candidate.token, { fullAudio: 'capable', invalid: false });
+                if (candidate.origin === 'pool') reportDownloadSuccess(poolPlatform, candidate.token);
+            }
             if (savedPreview && savedPreview !== upstream) discardUpstream(savedPreview);
             return upstream;
         } catch (e: any) {
@@ -1098,6 +1109,8 @@ async function rawProduceAccountAware(source: string, trackId: string, spec: Dow
                 const message = (leaseWasLost ? 'playback account lease was lost while the provider resolution was active' : String(e?.message ?? 'download failed')).slice(0, 240);
                 failures.push({ kind, message });
                 if (!leaseWasLost) {
+                    if (kind === 'auth') noteAccountEvidence(poolPlatform, candidate.token, { invalid: true });
+                    else if (kind === 'entitlement') noteAccountEvidence(poolPlatform, candidate.token, { fullAudio: 'blocked' });
                     if (candidate.origin === 'pool') reportDownloadFailure(poolPlatform, candidate.token, kind, message);
                     await noteAccountFailure({ platform: poolPlatform, token: candidate.token, kind, message, label: candidate.label, origin: candidate.origin }).catch(() => {});
                 }
