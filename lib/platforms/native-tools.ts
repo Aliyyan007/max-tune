@@ -706,7 +706,7 @@ export async function downloadAppleNative(
         .filter((u) => /^https?:\/\//.test(u));
     const wrapperList = allowUserWrapper && userWrapperUrls.length ? userWrapperUrls : staticWrapperUrls;
     type Wrapper = AppleWrapperEndpoint & { url: string; regions: string[]; source?: string };
-    const staticMaxConcurrency = Math.max(1, Math.min(8, Number(process.env.APPLE_WRAPPER_MAX_CONCURRENCY ?? 1) || 1));
+    const staticMaxConcurrency = Math.max(1, Math.min(8, Number(process.env.APPLE_WRAPPER_MAX_CONCURRENCY ?? 3) || 1));
 
     // Probe all wrappers in parallel — sequential /status checks put N×20s on
     // the critical path when a wrapper is down.

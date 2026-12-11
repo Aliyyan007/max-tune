@@ -39,7 +39,7 @@ export function accountLeaseMs(): number {
 
 export function accountMaxConcurrency(platform: string): number {
     const suffix = platform.toUpperCase().replace(/[^A-Z0-9]/g, '_');
-    const raw = process.env[`ACCOUNT_MAX_CONCURRENCY_${suffix}`] ?? process.env.ACCOUNT_MAX_CONCURRENCY ?? '1';
+    const raw = process.env[`ACCOUNT_MAX_CONCURRENCY_${suffix}`] ?? process.env.ACCOUNT_MAX_CONCURRENCY ?? (suffix === 'APPLE' ? '3' : '1');
     return Math.max(1, Number(raw) || 1);
 }
 
