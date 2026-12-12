@@ -416,9 +416,11 @@ development (only while it is on).
   entries missing size metadata before subtracting bytes.
 - `/api/metrics` is closed by default in both web and worker: without
   `METRICS_TOKEN` it returns 503, and with it requires Bearer auth. Catalog
-  read/search endpoints share a modest per-IP limiter (`catalog:<ip>`, 180/min)
-  so scraping cannot burn provider quotas while normal platform switching
-  remains comfortable.
+  read/search endpoints share a modest process-local per-IP limiter
+  (`catalog:<ip>`, 180/min) so scraping cannot burn provider quotas while
+  normal platform switching remains comfortable. Do not move this high-volume
+  read limiter onto Redis: every catalog request would spend the same scarce
+  free-tier Redis command budget that the download queue itself needs.
 - Set `JOB_PAYLOAD_ENCRYPTION_KEY` in production. It encrypts job payloads,
   result URLs/metadata, sensitive errors, and Redis-bridged credential pool
   values with AES-GCM. Losing/rotating it makes existing encrypted jobs unreadable.

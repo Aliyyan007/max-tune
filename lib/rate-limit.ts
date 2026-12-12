@@ -15,16 +15,7 @@ if n > limit then return 0 end
 return 1
 `;
 
-export async function rateLimit(key: string, limit: number, windowSec: number): Promise<boolean> {
-    if (queueEnabled()) {
-        try {
-            return Number(await cmd('EVAL', LUA, 1, `rl:${key}`, limit, windowSec)) === 1;
-        } catch {
-            // Fail open on a Redis control-plane blip rather than making every
-            // download unavailable; the job queue itself already depends on Redis.
-            return true;
-        }
-    }
+function memoryRateLimitHit(key: string, limit: number, windowSec: number): boolean {
     const now = Date.now();
     const r = memory.get(key) ?? { count: 0, resetAt: now + windowSec * 1000 };
     if (now > r.resetAt) {
@@ -37,6 +28,27 @@ export async function rateLimit(key: string, limit: number, windowSec: number): 
         for (const [k, v] of memory) if (v.resetAt < now) memory.delete(k);
     }
     return r.count <= limit;
+}
+
+/** Process-local fixed-window limiter for high-volume read/catalog endpoints.
+ * Using Redis for every search would spend the same scarce free-tier request
+ * budget that the download queue itself needs. Sensitive mutations still use
+ * the distributed limiter above. */
+export function memoryRateLimit(key: string, limit: number, windowSec: number): boolean {
+    return memoryRateLimitHit(key, limit, windowSec);
+}
+
+export async function rateLimit(key: string, limit: number, windowSec: number): Promise<boolean> {
+    if (queueEnabled()) {
+        try {
+            return Number(await cmd('EVAL', LUA, 1, `rl:${key}`, limit, windowSec)) === 1;
+        } catch {
+            // Fail open on a Redis control-plane blip rather than making every
+            // download unavailable; the job queue itself already depends on Redis.
+            return true;
+        }
+    }
+    return memoryRateLimitHit(key, limit, windowSec);
 }
 
 export async function rateLimitReset(key: string): Promise<void> {
