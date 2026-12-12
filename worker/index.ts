@@ -739,6 +739,21 @@ function bearerAuthorized(header: string | undefined, expected: string): boolean
         crypto.createHash('sha256').update(expected).digest()
     );
 }
+let readyRedisProbe: { at: number; ok: boolean } | null = null;
+const READY_REDIS_PROBE_TTL_MS = Math.max(60_000, Number(process.env.READY_REDIS_PROBE_TTL_MS ?? 5 * 60_000) || 5 * 60_000);
+async function readyRedisReachable(): Promise<boolean> {
+    if (readyRedisProbe && Date.now() - readyRedisProbe.at < READY_REDIS_PROBE_TTL_MS) return readyRedisProbe.ok;
+    try {
+        // PING can remain answered after an Upstash counted-request budget is
+        // exhausted; this normally-absent key proves counted reads still work.
+        await cmd('GET', 'ready:probe');
+        readyRedisProbe = { at: Date.now(), ok: true };
+    } catch {
+        readyRedisProbe = { at: Date.now(), ok: false };
+    }
+    return readyRedisProbe.ok;
+}
+
 const server = http.createServer(async (req, res) => {
     try {
         const url = new URL(req.url ?? '/', 'http://localhost');
@@ -779,9 +794,10 @@ const server = http.createServer(async (req, res) => {
         }
         if (url.pathname === '/ready') {
             const artifactsOk = cacheEnabled() || process.env.NODE_ENV !== 'production' || process.env.ALLOW_INLINE_RESULTS === '1';
-            const ok = queueEnabled() && QUEUES.length > 0 && artifactsOk && !stopping;
+            const redisOk = await readyRedisReachable();
+            const ok = queueEnabled() && QUEUES.length > 0 && artifactsOk && redisOk && !stopping;
             res.writeHead(ok ? 200 : 503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
-            res.end(JSON.stringify({ ok, queueEnabled: queueEnabled(), queues: QUEUES, redisPool: upstashPoolStatus(), cache: cacheEnabled() ? 'r2' : 'inline-dev', artifactsOk }));
+            res.end(JSON.stringify({ ok, queueEnabled: queueEnabled(), queues: QUEUES, redis: redisOk, redisCheckedAt: readyRedisProbe?.at, redisPool: upstashPoolStatus(), cache: cacheEnabled() ? 'r2' : 'inline-dev', artifactsOk }));
             return;
         }
         res.writeHead(200, { 'Content-Type': 'application/json' });
