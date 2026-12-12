@@ -414,6 +414,10 @@ development (only while it is on).
   LRU index (no independent 30d TTL); expiring size metadata separately made
   `cache:total` drift upward. Eviction falls back to an R2 HEAD for legacy
   entries missing size metadata before subtracting bytes.
+- `/api/health` is Render's continuous liveness probe. Its queue-depth portion
+  is cached for 60s per web process; never make every health probe perform
+  uncached Redis reads, because the probe volume itself can exhaust free
+  Upstash command budgets. `/api/metrics` remains the fresh detailed view.
 - `/api/metrics` is closed by default in both web and worker: without
   `METRICS_TOKEN` it returns 503, and with it requires Bearer auth. Catalog
   read/search endpoints share a modest process-local per-IP limiter
