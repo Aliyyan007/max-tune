@@ -1,7 +1,7 @@
 import axios from 'axios';
 import fs from 'fs';
 import path from 'path';
-import { annotateToken, pickToken, reportToken, tokensFor, getSettingShared, admin } from '@/lib/token-pool';
+import { annotateToken, pickToken, reportToken, tokensFor, getSettingShared, primeSharedSettingCache, admin } from '@/lib/token-pool';
 import { baseAlbum, baseArtist, baseTrack, emptyArtistResults, emptyResults, mapLimit, proxiedImg, toDateString, toEpochSeconds } from './normalize';
 import { DownloadError } from './types';
 import type { DownloadHint, DownloadInfo, PlatformAdapter, QualityId, RequestContext } from './types';
@@ -240,6 +240,7 @@ function tidalSessionStore(fields: Record<string, string>) {
         try {
             admin.setSetting('tidalRefreshToken', fields.refresh_token);
         } catch {}
+        primeSharedSettingCache('tidalRefreshToken', fields.refresh_token);
         try {
             import('../queue').then((q) => q.kvSet('setting:tidalRefreshToken', fields.refresh_token!));
         } catch {}
@@ -247,6 +248,8 @@ function tidalSessionStore(fields: Record<string, string>) {
     }
     if (fields.access_token) {
         process.env.TIDAL_ACCESS_TOKEN = fields.access_token;
+        primeSharedSettingCache('tidalAccessToken', fields.access_token);
+        if (fields.expires_at) primeSharedSettingCache('tidalAccessTokenExpiresAt', fields.expires_at);
         try {
             admin.add('tidal', fields.access_token, 'auto-refresh');
         } catch {}
@@ -270,8 +273,11 @@ function jwtExpiryMs(token: string): number {
     }
 }
 
-async function validSharedTidalAccessToken(marginMs = 2 * 60 * 1000): Promise<string | null> {
-    const [token, storedExpiry] = await Promise.all([getSettingShared('tidalAccessToken'), getSettingShared('tidalAccessTokenExpiresAt')]);
+async function validSharedTidalAccessToken(marginMs = 2 * 60 * 1000, fresh = false): Promise<string | null> {
+    const [token, storedExpiry] = await Promise.all([
+        getSettingShared('tidalAccessToken', { fresh }),
+        getSettingShared('tidalAccessTokenExpiresAt', { fresh })
+    ]);
     if (!token) return null;
     const expiry = Number(storedExpiry ?? 0) || jwtExpiryMs(token);
     return expiry > Date.now() + marginMs ? token : null;
@@ -301,13 +307,13 @@ export async function refreshTidalToken(): Promise<string | null> {
         // Another web/worker process may already have minted a perfectly valid
         // token. Refresh tokens rotate, so checking the shared artifact first
         // avoids needless rotation and most cross-process races.
-        const alreadyFresh = await validSharedTidalAccessToken();
+        const alreadyFresh = await validSharedTidalAccessToken(2 * 60 * 1000, true);
         if (alreadyFresh) return alreadyFresh;
         const locked = await acquireTidalRefreshLock();
         if (!locked) {
             for (let i = 0; i < 10; i++) {
                 await new Promise((resolve) => setTimeout(resolve, 500));
-                const token = await validSharedTidalAccessToken();
+                const token = await validSharedTidalAccessToken(2 * 60 * 1000, true);
                 if (token) return token;
             }
             return null;
@@ -315,14 +321,14 @@ export async function refreshTidalToken(): Promise<string | null> {
         try {
             // Re-check after acquiring the distributed lock: the holder may have
             // completed while this process was waiting for the lock result.
-            const freshAfterLock = await validSharedTidalAccessToken();
+            const freshAfterLock = await validSharedTidalAccessToken(2 * 60 * 1000, true);
             if (freshAfterLock) return freshAfterLock;
             const session = tidalSessionLoad();
             // Redis is the newest rotated credential. Env/file values are only
             // bootstrap seeds — preferring them after rotation would repeatedly
             // resurrect an invalidated refresh token.
             const refreshToken =
-                (await getSettingShared('tidalRefreshToken')) ||
+                (await getSettingShared('tidalRefreshToken', { fresh: true })) ||
                 session?.refresh_token ||
                 process.env.TIDAL_REFRESH_TOKEN;
             if (!refreshToken) return null;

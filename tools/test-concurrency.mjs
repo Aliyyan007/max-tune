@@ -95,9 +95,9 @@ async function main() {
 
     let fifth = null;
     if (saturated) {
-        // Capacity snapshots are intentionally cached for 750ms; cross that boundary
+        // Capacity snapshots are intentionally cached for 5s; cross that boundary
         // so the POST observes the saturated state rather than startup state.
-        await sleep(850);
+        await sleep(5100);
         fifth = await postSpec(specs[4]);
         const d = fifth.json?.data;
         if (d?.job) jobs.push(d.job);

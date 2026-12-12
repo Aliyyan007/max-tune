@@ -7,10 +7,11 @@ export const runtime = 'nodejs';
 // Cheap liveness endpoint for load balancers and uptime checks. No provider
 // calls are made here — deep platform capability belongs to /api/platform-health.
 // Render probes this route continuously. Queue depth freshness is therefore
-// cached briefly per process; otherwise the health check itself can consume a
-// large share of the free Upstash command budget before any user downloads.
+// cached per process; otherwise the health check itself can consume a large
+// share of the free Upstash command budget before any user downloads. Detailed
+// fresh operational state remains available behind /api/metrics.
 let depthSnapshot: { at: number; depths: Record<string, number> } | null = null;
-const DEPTH_SNAPSHOT_TTL_MS = 60_000;
+const DEPTH_SNAPSHOT_TTL_MS = Math.max(60_000, Number(process.env.HEALTH_QUEUE_SNAPSHOT_TTL_MS ?? 5 * 60_000) || 5 * 60_000);
 
 export async function GET() {
     let depths: Record<string, number> = {};
@@ -30,6 +31,7 @@ export async function GET() {
                 uptimeSec: Math.round(process.uptime()),
                 mode: queueEnabled() ? 'queue' : 'local',
                 queue: depths,
+                queueSnapshotAt: depthSnapshot?.at,
                 redisPool: upstashPoolStatus(),
                 artifactStore: cacheEnabled() ? 'r2' : queueEnabled() ? 'inline-dev' : 'local-stream'
             }

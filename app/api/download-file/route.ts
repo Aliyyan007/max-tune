@@ -13,6 +13,7 @@ import { liveUrlForJob, liveUrlForJobRouted, probeLiveArtifact } from '@/lib/liv
 import { recordGlobalFromJob } from '@/lib/recent-downloads-server';
 import { contentDispositionAttachment } from '@/lib/content-disposition';
 import { normalizePushDevice, registerJobPushDevice } from '@/lib/push-targeting';
+import { notifyWorkersWake } from '@/lib/worker-wake';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
@@ -150,6 +151,7 @@ export async function POST(request: NextRequest) {
                     throw e;
                 }
             }
+            void notifyWorkersWake().catch(() => {});
             const created = await jobGet(job).catch(() => null);
             const qp = created?.stage === 'queued' ? await queuePosition(job, String(created.queue ?? '')).catch(() => undefined) : undefined;
             const capacity = await queueCapacitySnapshot().catch(() => null);

@@ -11,6 +11,7 @@ import type { AlbumZipSpec } from '@/lib/album-zip-produce';
 import { rateLimit, clientIp } from '@/lib/rate-limit';
 import { contentDispositionAttachment } from '@/lib/content-disposition';
 import { normalizePushDevice, registerJobPushDevice } from '@/lib/push-targeting';
+import { notifyWorkersWake } from '@/lib/worker-wake';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
@@ -95,6 +96,7 @@ export async function POST(request: NextRequest) {
                     throw e;
                 }
             }
+            void notifyWorkersWake().catch(() => {});
             const created = await jobGet(id).catch(() => null);
             const qp = created?.stage === 'queued' ? await queuePosition(id, String(created.queue ?? '')).catch(() => undefined) : undefined;
             const capacity = await queueCapacitySnapshot().catch(() => null);

@@ -11,6 +11,10 @@ envVarGroups:
         sync: false
       - key: UPSTASH_REDIS_TOKEN_2
         sync: false
+      # Optional JSON standby pool for additional free databases:
+      # [{"url":"https://db3.upstash.io","token":"..."}]
+      - key: UPSTASH_REDIS_ACCOUNTS
+        sync: false
       - key: R2_ENDPOINT
         sync: false
       - key: R2_BUCKET
@@ -36,6 +40,10 @@ envVarGroups:
       - key: TIDAL_ACCESS_TOKEN
         sync: false
       - key: TIDAL_REFRESH_TOKEN
+        sync: false
+      - key: TIDAL_CLIENT_ID
+        sync: false
+      - key: TIDAL_CLIENT_SECRET
         sync: false
       - key: DEEZER_ARL
         sync: false

@@ -16,8 +16,9 @@ import { pipeline } from 'stream';
 import axios from 'axios';
 import {
     dequeueJob, jobDone, jobGet, jobSet, queueEnabled, touchInflight, retryJob, deferJobForCapacity,
-    cancelRequested, QUEUE_APPLE, QUEUE_GENERIC, queueDepths, jobCounters, cmd, LEASE_MS, publicErrorMessage, upstashPoolStatus
+    cancelRequested, QUEUE_APPLE, QUEUE_GENERIC, queueDepths, jobCounters, cmd, LEASE_MS, publicErrorMessage, upstashPoolStatus, workerConfigVersion
 } from '../lib/queue';
+import { effectiveWorkerSecret } from '../lib/fleet-config';
 import { cacheEnabled, cachePutFile, presignGet, cacheKeyFor, objectKey, zipCacheKeyFor, previewZipCacheKeyFor } from '../lib/download-cache';
 import { stageToFile, probeFileDuration, classifyDlError, pipelineSlots, artifactFilename, setProgress, type DownloadSpec } from '../lib/server-download';
 import { produceAlbumZipFile, type AlbumZipSpec } from '../lib/album-zip-produce';
@@ -36,6 +37,9 @@ axios.defaults.httpsAgent = new https.Agent({ keepAlive: true, maxSockets: 64 })
 const CAPS = (process.env.WORKER_CAPS ?? 'generic').split(',').map((s) => s.trim()).filter(Boolean);
 const QUEUES = [...(CAPS.includes('apple') ? [QUEUE_APPLE] : []), ...(CAPS.includes('generic') ? [QUEUE_GENERIC] : [])];
 const POLL_MS = Number(process.env.WORKER_POLL_MS ?? 500);
+const IDLE_POLL_MAX_MS = Math.max(2_000, Number(process.env.WORKER_IDLE_POLL_MAX_MS ?? 60_000) || 60_000);
+const CONFIG_SYNC_INTERVAL_MS = Math.max(60_000, Number(process.env.WORKER_CONFIG_SYNC_INTERVAL_MS ?? 5 * 60_000) || 5 * 60_000);
+const REGISTRY_HEARTBEAT_MS = Math.max(15_000, Number(process.env.WORKER_REGISTRY_HEARTBEAT_MS ?? 45_000) || 45_000);
 const CONCURRENCY = Math.max(1, Number(process.env.WORKER_CONCURRENCY ?? 3) || 3);
 const MAX_ATTEMPTS = Math.max(1, Number(process.env.JOB_MAX_ATTEMPTS ?? 3));
 const INLINE_RESULT_MAX = 8 * 1024 * 1024;
@@ -44,6 +48,59 @@ const WORKER_ID = `${os.hostname()}-${process.pid}-${Math.random().toString(16).
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 let stopping = false;
 let active = 0;
+let wakePending = false;
+const wakeWaiters = new Set<() => void>();
+
+function signalWake() {
+    wakePending = true;
+    for (const finish of [...wakeWaiters]) finish();
+}
+
+function waitForWake(ms: number): Promise<void> {
+    if (wakePending) {
+        wakePending = false;
+        return Promise.resolve();
+    }
+    return new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            wakeWaiters.delete(finish);
+            resolve();
+        };
+        const timer = setTimeout(finish, ms);
+        timer.unref?.();
+        wakeWaiters.add(finish);
+    });
+}
+
+let lastConfigVersion = '';
+let configSyncInFlight: Promise<void> | null = null;
+async function syncSharedConfig(force = false): Promise<void> {
+    let version: string | null | undefined;
+    try {
+        version = await workerConfigVersion();
+    } catch {
+        version = undefined;
+    }
+    if (version === undefined && !force) return;
+    const marker = version ?? '<absent>';
+    if (!force && version !== undefined && marker === lastConfigVersion) return;
+    if (configSyncInFlight) return configSyncInFlight;
+    configSyncInFlight = (async () => {
+        await Promise.allSettled([
+            hydrateSessionsFromRedis(true),
+            hydrateTokenPoolFromRedis(),
+            hydrateSettingsFromRedis()
+        ]);
+        if (version !== undefined) lastConfigVersion = marker;
+    })().finally(() => {
+        configSyncInFlight = null;
+    });
+    return configSyncInFlight;
+}
 const metrics = {
     claimed: 0,
     completed: 0,
@@ -538,6 +595,7 @@ async function processZip(id: string, spec: AlbumZipSpec, isCancelled: () => boo
 
 async function processClaim(claim: NonNullable<Awaited<ReturnType<typeof dequeueJob>>>): Promise<void> {
     const { id, payload, kind, attempt, token } = claim;
+    await syncSharedConfig(false).catch(() => {});
     metrics.claimed++;
     metrics.lastJobAt = Date.now();
     const short = id.slice(0, 8);
@@ -616,6 +674,8 @@ async function processClaim(claim: NonNullable<Awaited<ReturnType<typeof dequeue
             console.log(`[worker] ${short} cancelled`);
         } else if (errorKind === 'capacity') {
             const delay = Math.max(1000, Number((e as any)?.retryAfterMs ?? 5000) || 5000);
+            const retryWake = setTimeout(signalWake, Math.min(delay + 250, 60_000));
+            retryWake.unref?.();
             const deferred = await deferJobForCapacity(id, msg, delay, token).catch(() => 'lost' as const);
             if (deferred === 'deferred') {
                 metrics.capacityDeferred++;
@@ -630,6 +690,8 @@ async function processClaim(claim: NonNullable<Awaited<ReturnType<typeof dequeue
         } else if (attempt < MAX_ATTEMPTS && retriableFailure(e)) {
             metrics.retried++;
             const backoff = Math.min(30_000, 2000 * 2 ** Math.max(0, attempt - 1));
+            const retryWake = setTimeout(signalWake, Math.min(backoff + 250, 60_000));
+            retryWake.unref?.();
             await retryJob(id, msg, backoff, token).catch(async () => {
                 await finishJob(id, false, { error: msg, errorKind }, token);
             });
@@ -669,6 +731,14 @@ async function workerRegistryHeartbeat() {
 // the platform kills it after the port-scan timeout. The listener doubles as
 // liveness/readiness/metrics for operators and external pingers.
 const PORT = Number(process.env.PORT ?? 3101);
+function bearerAuthorized(header: string | undefined, expected: string): boolean {
+    const got = /^Bearer\s+(.+)$/i.exec(header ?? '')?.[1]?.trim() ?? '';
+    if (!expected || !got) return false;
+    return crypto.timingSafeEqual(
+        crypto.createHash('sha256').update(got).digest(),
+        crypto.createHash('sha256').update(expected).digest()
+    );
+}
 const server = http.createServer(async (req, res) => {
     try {
         const url = new URL(req.url ?? '/', 'http://localhost');
@@ -676,13 +746,27 @@ const server = http.createServer(async (req, res) => {
             await handleLiveRequest(req, res, url);
             return;
         }
+        if (url.pathname === '/wake') {
+            const expected = effectiveWorkerSecret() ?? '';
+            if (req.method !== 'POST') {
+                res.writeHead(405, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+                res.end(JSON.stringify({ ok: false, error: 'POST required' }));
+                return;
+            }
+            if (!expected || !bearerAuthorized(req.headers.authorization, expected)) {
+                res.writeHead(expected ? 401 : 503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+                res.end(JSON.stringify({ ok: false, error: expected ? 'unauthorized' : 'worker wake secret is not configured' }));
+                return;
+            }
+            signalWake();
+            void syncSharedConfig(false).catch(() => {});
+            res.writeHead(200, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
+            res.end(JSON.stringify({ ok: true }));
+            return;
+        }
         if (url.pathname === '/metrics') {
             const expected = (process.env.METRICS_TOKEN ?? '').trim();
-            const got = /^Bearer\s+(.+)$/i.exec(req.headers.authorization ?? '')?.[1]?.trim() ?? '';
-            const authorized = expected && got && crypto.timingSafeEqual(
-                crypto.createHash('sha256').update(got).digest(),
-                crypto.createHash('sha256').update(expected).digest()
-            );
+            const authorized = bearerAuthorized(req.headers.authorization, expected);
             if (!expected || !authorized) {
                 res.writeHead(expected ? 401 : 503, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' });
                 res.end(JSON.stringify({ ok: false, error: expected ? 'unauthorized' : 'metrics token is not configured' }));
@@ -719,20 +803,19 @@ async function main() {
     }
     server.listen(PORT, () => console.log(`[worker] health on :${PORT}`));
     // Pull provider sessions written by the web process's connect flows — the
-    // two disks don't share storage, Redis is the bridge.
-    await hydrateSessionsFromRedis().catch(() => {});
-    await hydrateTokenPoolFromRedis().catch(() => false);
-    await hydrateSettingsFromRedis().catch(() => false);
+    // two disks don't share storage, Redis is the bridge. Afterwards one tiny
+    // version-key read detects config generations instead of polling every
+    // credential and settings key on a fixed timer.
+    await syncSharedConfig(true).catch(() => {});
     setInterval(() => {
-        hydrateSessionsFromRedis().catch(() => {});
-        hydrateTokenPoolFromRedis().catch(() => false);
-        hydrateSettingsFromRedis().catch(() => false);
-    }, 30_000).unref();
+        void syncSharedConfig(false).catch(() => {});
+    }, CONFIG_SYNC_INTERVAL_MS).unref();
     await workerRegistryHeartbeat();
-    setInterval(workerRegistryHeartbeat, 15_000).unref();
+    setInterval(workerRegistryHeartbeat, REGISTRY_HEARTBEAT_MS).unref();
     console.log(`[worker] up — id=${WORKER_ID} caps=${CAPS.join('+')} queues=${QUEUES.join('+')} concurrency=${CONCURRENCY} cache=${cacheEnabled() ? 'r2' : 'inline-dev'}`);
 
     let idle = 0;
+    let errorStreak = 0;
     while (!stopping) {
         try {
             if (active >= CONCURRENCY) {
@@ -740,18 +823,20 @@ async function main() {
                 continue;
             }
             const claim = await dequeueJob(QUEUES, WORKER_ID, LEASE_MS);
+            errorStreak = 0;
             if (!claim) {
                 idle++;
-                await sleep(Math.min(POLL_MS * Math.ceil(idle / 4), 2_000));
+                await waitForWake(Math.min(POLL_MS * Math.ceil(idle / 4), IDLE_POLL_MAX_MS));
                 continue;
             }
             idle = 0;
             active++;
             void processClaim(claim).finally(() => active--);
         } catch (e: any) {
+            errorStreak++;
             metrics.lastError = publicErrorMessage(String(e?.message ?? e)) ?? '';
             console.log(`[worker] poll error: ${metrics.lastError}${e?.cause?.code ? ` cause=${e.cause.code}` : ''}`);
-            await sleep(5000);
+            await waitForWake(Math.min(5_000 * errorStreak, 60_000));
         }
     }
 
@@ -766,6 +851,7 @@ for (const sig of ['SIGINT', 'SIGTERM'] as const) {
     process.on(sig, () => {
         if (!stopping) console.log(`[worker] ${sig} received — draining`);
         stopping = true;
+        signalWake();
     });
 }
 

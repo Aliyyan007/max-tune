@@ -2124,8 +2124,8 @@ function mirrorProgressRemote(id: string, p: JobProgress, stageChanged: boolean)
     const last = remoteProgressAt.get(id) ?? 0;
     const terminal = p.stage === 'done' || p.stage === 'error';
     // Chunk-level production can fire hundreds of updates per second. Mirror
-    // stage transitions immediately but byte counters at most ~2/sec/job.
-    if (!stageChanged && !terminal && now - last < 500) return;
+    // stage transitions immediately but byte counters at most ~1/sec/job.
+    if (!stageChanged && !terminal && now - last < 1000) return;
     remoteProgressAt.set(id, now);
     jobSet(id, {
         stage: p.stage,

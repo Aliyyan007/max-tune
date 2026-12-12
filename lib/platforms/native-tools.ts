@@ -185,15 +185,15 @@ export async function hydrateSessionsFromRedis(force = false): Promise<void> {
     try {
         const { kvGet } = await import('../queue');
         const dir = path.join(process.cwd(), 'data');
-        const writeIfAbsent = async (name: string, key: string) => {
+        const writeIfChanged = async (name: string, key: string) => {
             const p = path.join(dir, name);
-            if (fs.existsSync(p)) return;
             const v = await kvGet(key);
             if (!v) return;
+            if (fs.existsSync(p) && fs.readFileSync(p, 'utf-8') === v) return;
             fs.mkdirSync(dir, { recursive: true });
             fs.writeFileSync(p, v, { mode: 0o600 });
         };
-        await writeIfAbsent('spotify-redis.json', 'session:spotify');
+        await writeIfChanged('spotify-redis.json', 'session:spotify');
         const amazonPath = path.join(dir, 'amazon-session.json');
         const amazonShared = await kvGet('session:amazon');
         if (amazonShared) {
@@ -208,8 +208,9 @@ export async function hydrateSessionsFromRedis(force = false): Promise<void> {
             const existing = fs.existsSync(amazonPath) ? fs.readFileSync(amazonPath, 'utf-8') : null;
             // A website-cookie-only export can refresh gateway JWTs, but it cannot
             // sign Widevine license requests. Prefer the shared full mobile session
-            // whenever the local file is absent or merely partial.
-            if (!existing || (!mobileMaterial(existing) && mobileMaterial(amazonShared))) {
+            // whenever the local file is absent or merely partial; otherwise the
+            // shared copy is authoritative when it changes.
+            if (!existing || (existing !== amazonShared && (mobileMaterial(amazonShared) || !mobileMaterial(existing)))) {
                 fs.mkdirSync(dir, { recursive: true });
                 fs.writeFileSync(amazonPath, amazonShared, { mode: 0o600 });
             }

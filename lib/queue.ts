@@ -382,18 +382,89 @@ export async function enqueueJob(id: string, payload: string | object, source: s
 }
 
 const CLAIM_LUA = `
-local inflight = KEYS[#KEYS]
+local qcount = #KEYS - 2
+local inflight = KEYS[#KEYS - 1]
+local delayed = KEYS[#KEYS]
 local worker = ARGV[1]
 local now = tonumber(ARGV[2])
 local lease = tonumber(ARGV[3])
+local maxAttempts = tonumber(ARGV[4 + qcount]) or 3
+
+-- Delayed retries/capacity waits are re-armed inside the claim script itself.
+-- REST billing counts one EVAL as one request; folding this maintenance into
+-- the claim prevents idle workers from spending several extra requests on
+-- every otherwise-empty poll.
+local due = redis.call('ZRANGEBYSCORE', delayed, '-inf', now, 'LIMIT', 0, 50)
+for _, did in ipairs(due) do
+  local dkey = 'job:' .. did
+  local dstate = redis.call('HGET', dkey, 'state') or ''
+  local dq = redis.call('HGET', dkey, 'queue') or 'q:dl:generic'
+  redis.call('ZREM', delayed, did)
+  if dstate == 'queued' then
+    redis.call('LPUSH', dq, did)
+  end
+end
+
 -- Per-capability caps: ARGV[3 + qi] is the inflight cap for KEYS[qi]. Counting
 -- the small inflight set once per claim is far cheaper than starving a whole
 -- platform lane behind serialized jobs (apple/spotify) or over-admitting them.
+-- The same scan performs stale-lease recovery atomically, so crashed workers
+-- do not strand jobs even though idle polling is deliberately infrequent.
 local counts = {}
 local members = redis.call('ZRANGE', inflight, 0, -1)
 for _, mid in ipairs(members) do
-  local mq = redis.call('HGET', 'job:' .. mid, 'queue') or ''
-  counts[mq] = (counts[mq] or 0) + 1
+  local mkey = 'job:' .. mid
+  local mq = redis.call('HGET', mkey, 'queue') or ''
+  local mstate = redis.call('HGET', mkey, 'state') or ''
+  local mlease = tonumber(redis.call('HGET', mkey, 'leaseUntil') or '0') or 0
+  if mstate ~= 'processing' then
+    redis.call('ZREM', inflight, mid)
+  elseif mlease <= now then
+    local cancelled = redis.call('HGET', mkey, 'cancelRequested') or ''
+    local attempt = tonumber(redis.call('HGET', mkey, 'attempt') or '1') or 1
+    if cancelled == '1' or cancelled == 'true' then
+      redis.call('HSET', mkey,
+        'state', 'error',
+        'stage', 'error',
+        'error', 'cancelled',
+        'errorKind', 'cancelled',
+        'worker', '',
+        'leaseUntil', 0,
+        'finishedAt', now,
+        'at', now
+      )
+      redis.call('ZREM', inflight, mid)
+      redis.call('HINCRBY', 'stats:jobs', 'failed', 1)
+    elseif attempt >= maxAttempts then
+      redis.call('HSET', mkey,
+        'state', 'error',
+        'stage', 'error',
+        'error', 'worker stopped repeatedly before producing the artifact',
+        'errorKind', 'tool',
+        'worker', '',
+        'leaseUntil', 0,
+        'finishedAt', now,
+        'at', now
+      )
+      redis.call('ZREM', inflight, mid)
+      redis.call('HINCRBY', 'stats:jobs', 'failed', 1)
+    else
+      redis.call('HSET', mkey,
+        'state', 'queued',
+        'stage', 'queued',
+        'worker', '',
+        'leaseUntil', 0,
+        'requeuedAt', now,
+        'at', now
+      )
+      redis.call('HINCRBY', mkey, 'requeueCount', 1)
+      redis.call('ZREM', inflight, mid)
+      redis.call('LPUSH', mq ~= '' and mq or 'q:dl:generic', mid)
+      redis.call('HINCRBY', 'stats:jobs', 'requeued', 1)
+    end
+  else
+    counts[mq] = (counts[mq] or 0) + 1
+  end
 end
 -- Capability queues exist only so specialized workers can subscribe to subsets.
 -- A worker with multiple capabilities must not priority-starve one platform:
@@ -402,7 +473,7 @@ end
 local bestq = nil
 local bestid = nil
 local bestcreated = nil
-for qi = 1, #KEYS - 1 do
+for qi = 1, qcount do
   local q = KEYS[qi]
   local cap = tonumber(ARGV[3 + qi]) or 3
   local heads = redis.call('LRANGE', q, -1, -1)
@@ -430,7 +501,7 @@ if state ~= 'queued' then
 end
 local notbefore = tonumber(redis.call('HGET', key, 'retryNotBefore') or '0') or 0
 if notbefore > now then
-  redis.call('ZADD', 'q:dl:delayed', notbefore, id)
+  redis.call('ZADD', delayed, notbefore, id)
   return {id, 'delayed'}
 end
 local seq = redis.call('INCR', 'q:dl:claimseq')
@@ -553,12 +624,11 @@ export type JobClaim = { id: string; payload: any; kind: string; attempt: number
 
 export async function dequeueJob(queues: string[], workerId: string, leaseMs = LEASE_MS): Promise<JobClaim | null> {
     if (!queueEnabled() || !queues.length) return null;
-    await recoverDelayedJobs().catch(() => 0);
-    for (const q of queues) await recoverStaleJobs(q, 10).catch(() => 0);
+    const maxAttempts = Math.max(1, Number(process.env.JOB_MAX_ATTEMPTS ?? 3) || 3);
     // A skipped/missing id can sit ahead of valid work after a previous crash —
     // keep popping until the queues are empty or a real claim is made.
     for (let spins = 0; spins < 20; spins++) {
-        const res = await evalScript(CLAIM_LUA, [...queues, INFLIGHT], [workerId, Date.now(), leaseMs, ...queues.map((q) => inflightCapFor(q))]);
+        const res = await evalScript(CLAIM_LUA, [...queues, INFLIGHT, DELAYED], [workerId, Date.now(), leaseMs, ...queues.map((q) => inflightCapFor(q)), maxAttempts]);
         if (!res) break;
         const [id, status, token] = res as [string, string, string?];
         if (status !== 'claimed') continue;
@@ -812,10 +882,20 @@ local len = redis.call('LLEN', q)
 return len - idx
 `;
 
+const queuePositionCache = new Map<string, { at: number; value?: number }>();
+const QUEUE_POSITION_CACHE_MS = Math.max(500, Number(process.env.QUEUE_POSITION_CACHE_MS ?? 3000) || 3000);
 export async function queuePosition(id: string, queue: string): Promise<number | undefined> {
     if (!queueEnabled() || !queue) return undefined;
+    const cacheKey = `${queue}:${id}`;
+    const cached = queuePositionCache.get(cacheKey);
+    if (cached && Date.now() - cached.at < QUEUE_POSITION_CACHE_MS) return cached.value;
     const n = await evalScript(QUEUE_POSITION_LUA, [queue], [id]).catch(() => null);
-    return n == null ? undefined : Number(n);
+    const value = n == null ? undefined : Number(n);
+    queuePositionCache.set(cacheKey, { at: Date.now(), value });
+    if (queuePositionCache.size > 500) {
+        for (const [key, row] of queuePositionCache) if (Date.now() - row.at > 10 * 60 * 1000) queuePositionCache.delete(key);
+    }
+    return value;
 }
 
 export async function queueDepths(): Promise<Record<string, number>> {
@@ -836,10 +916,11 @@ export async function queueDepths(): Promise<Record<string, number>> {
 }
 
 let capacityCache: { at: number; value: { active: number; waiting: number; capacity: number; highPressure: boolean } } | null = null;
+const QUEUE_CAPACITY_CACHE_MS = Math.max(750, Number(process.env.QUEUE_CAPACITY_CACHE_MS ?? 5000) || 5000);
 export async function queueCapacitySnapshot(): Promise<{ active: number; waiting: number; capacity: number; highPressure: boolean }> {
-    // Status polling is frequent; the cap only needs sub-second freshness, not
-    // three extra Redis round-trips per browser poll.
-    if (capacityCache && Date.now() - capacityCache.at < 750) return capacityCache.value;
+    // Status polling is frequent; fleet pressure metadata does not need
+    // sub-second freshness, especially when every refresh costs three requests.
+    if (capacityCache && Date.now() - capacityCache.at < QUEUE_CAPACITY_CACHE_MS) return capacityCache.value;
     const d = await queueDepths();
     const active = Number(d.inflight ?? 0);
     const waiting = Number(d.generic ?? 0) + Number(d.apple ?? 0);
@@ -871,14 +952,36 @@ export async function kvGet(key: string): Promise<string | null> {
     }
 }
 
+const WORKER_CONFIG_VERSION_KEY = 'worker:configVersion';
+const WORKER_CONFIG_SHARED_KEY = /^(?:pool:tokenPool|session:.+|setting:.+)$/;
+const KV_SET_SHARED_LUA = `
+redis.call('SET', KEYS[1], ARGV[1])
+redis.call('INCR', KEYS[2])
+return 1
+`;
+const KV_DEL_SHARED_LUA = `
+redis.call('DEL', KEYS[1])
+redis.call('INCR', KEYS[2])
+return 1
+`;
+
 export async function kvSet(key: string, value: string): Promise<void> {
     if (!queueEnabled()) return;
-    await cmd('SET', key, encryptText(value));
+    const encoded = encryptText(value);
+    if (WORKER_CONFIG_SHARED_KEY.test(key)) await evalScript(KV_SET_SHARED_LUA, [key, WORKER_CONFIG_VERSION_KEY], [encoded]);
+    else await cmd('SET', key, encoded);
 }
 
 export async function kvDel(key: string): Promise<void> {
     if (!queueEnabled()) return;
-    await cmd('DEL', key);
+    if (WORKER_CONFIG_SHARED_KEY.test(key)) await evalScript(KV_DEL_SHARED_LUA, [key, WORKER_CONFIG_VERSION_KEY], []);
+    else await cmd('DEL', key);
+}
+
+export async function workerConfigVersion(): Promise<string | null> {
+    if (!queueEnabled()) return null;
+    const v = await cmd('GET', WORKER_CONFIG_VERSION_KEY);
+    return v == null ? null : String(v);
 }
 
 // ---------------- cache index helpers ----------------

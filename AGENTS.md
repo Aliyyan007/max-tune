@@ -415,9 +415,10 @@ development (only while it is on).
   `cache:total` drift upward. Eviction falls back to an R2 HEAD for legacy
   entries missing size metadata before subtracting bytes.
 - `/api/health` is Render's continuous liveness probe. Its queue-depth portion
-  is cached for 60s per web process; never make every health probe perform
-  uncached Redis reads, because the probe volume itself can exhaust free
-  Upstash command budgets. `/api/metrics` remains the fresh detailed view.
+  is cached for 5 minutes per web process (`HEALTH_QUEUE_SNAPSHOT_TTL_MS`);
+  never make every health probe perform uncached Redis reads, because the probe
+  volume itself can exhaust free Upstash command budgets. `/api/metrics` remains
+  the fresh detailed view.
 - `/api/metrics` is closed by default in both web and worker: without
   `METRICS_TOKEN` it returns 503, and with it requires Bearer auth. Catalog
   read/search endpoints share a modest process-local per-IP limiter
@@ -571,6 +572,25 @@ development (only while it is on).
   bootstrap entrypoint must dynamically initialize the worker only after env is
   filled because `lib/queue.ts` captures Redis/encryption env at module load.
   Direct env vars still override bootstrap for advanced isolated workers.
+- Free-tier Redis budget is part of the queue architecture. Job enqueue routes
+  POST authenticated `/wake` notifications to fresh worker URLs (static
+  `WORKER_PUBLIC_URL`/`WORKER_WAKE_URLS` plus the worker registry); idle workers
+  then use a slow adaptive backstop (`WORKER_IDLE_POLL_MAX_MS`, default 60s)
+  instead of tight polling. Never reintroduce multi-command periodic recovery:
+  delayed-job rearming and stale-lease recovery are folded into the single
+  claim Lua script, and REST billing counts that EVAL as one request. Worker
+  config/session/pool mirrors are versioned through `worker:configVersion`;
+  workers check that one key at job start and on a 5-minute safety interval
+  rather than polling every credential key. Worker registry heartbeats default
+  to 45s (`WORKER_REGISTRY_HEARTBEAT_MS`).
+- Shared settings reads (`getSettingShared`) are process-cached for 60s
+  (`SHARED_SETTING_CACHE_MS`) because Tidal metadata/site-config requests are
+  high-volume reads. Refresh-lock paths deliberately bypass the cache.
+- Browser job polling and worker progress mirroring are smoothed rather than
+  Redis-precision streams: production byte counters mirror at most 1/sec/job,
+  capacity snapshots cache for 5s, queue positions for 3s, and browser polling
+  uses 650ms/1000ms intervals. Do not tighten these without accounting for the
+  500k commands/month free-tier ceiling.
 - Render free-tier workers default to `WORKER_CONCURRENCY=3`. Do not lower that
   default; document conservative measurement-based increases for larger hosts.
 - `/api/fleet` is machine-to-machine only: constant-time Bearer comparison,

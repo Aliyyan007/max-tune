@@ -61,7 +61,7 @@ function mirrorPoolToRedis(force = false) {
     // JOB_PAYLOAD_ENCRYPTION_KEY is configured. The mirror is rate-limited so
     // per-track health accounting does not become a Redis write storm.
     const now = Date.now();
-    if (!force && now - lastPoolMirror < 10_000) return;
+    if (!force && now - lastPoolMirror < 60_000) return;
     lastPoolMirror = now;
     import('./queue').then((q) => q.kvSet('pool:tokenPool', JSON.stringify(store.state))).catch(() => {});
 }
@@ -153,16 +153,29 @@ export function setSetting(key: string, value: string) {
     } catch {}
     // Durable + shared with the worker — Redis survives Render restarts and is
     // visible to both processes (their disks are ephemeral and private).
+    primeSharedSettingCache(key, v);
     import('./queue').then((q) => q.kvSet(`setting:${key}`, v)).catch(() => {});
     return { [key]: settingsStore.values[key] ?? null };
 }
 
+const sharedSettingCache = new Map<string, { at: number; value: string | null }>();
+const SHARED_SETTING_CACHE_MS = Math.max(1_000, Number(process.env.SHARED_SETTING_CACHE_MS ?? 60_000) || 60_000);
+
+export function primeSharedSettingCache(key: string, value: string | null) {
+    sharedSettingCache.set(key, { at: Date.now(), value });
+}
+
 /** Async read that checks the shared Redis store first (set by the web process),
  * then the local settings file — this is how the worker sees web-side changes. */
-export async function getSettingShared(key: string): Promise<string | undefined> {
+export async function getSettingShared(key: string, opts: { fresh?: boolean } = {}): Promise<string | undefined> {
+    const cached = sharedSettingCache.get(key);
+    if (!opts.fresh && cached && Date.now() - cached.at < SHARED_SETTING_CACHE_MS) {
+        return cached.value !== null ? cached.value : getSetting(key);
+    }
     try {
         const { kvGet } = await import('./queue');
         const v = await kvGet(`setting:${key}`);
+        sharedSettingCache.set(key, { at: Date.now(), value: v });
         if (v !== null) return v;
     } catch {}
     return getSetting(key);
@@ -178,6 +191,7 @@ export async function hydrateSettingsFromRedis(): Promise<boolean> {
         const { kvGet } = await import('./queue');
         for (const key of SETTABLE_KEYS) {
             const v = await kvGet(`setting:${key}`);
+            sharedSettingCache.set(key, { at: Date.now(), value: v });
             if (v !== null && settingsStore.values[key] !== v) {
                 if (v) settingsStore.values[key] = v;
                 else delete settingsStore.values[key];
