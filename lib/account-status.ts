@@ -359,7 +359,7 @@ async function buildStatuses(redisSpotifySession: string | null): Promise<Record
         if (state === 'free' && fullCapable > 0) state = 'mixed';
 
         const parts: string[] = [];
-        if (!activeAccounts) parts.push('no active account');
+        if (!activeAccounts) parts.push('unconfigured');
         else {
             parts.push(`${activeAccounts} active`);
             if (premium) parts.push(`${premium} pro`);

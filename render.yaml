@@ -11,8 +11,17 @@ envVarGroups:
         sync: false
       - key: UPSTASH_REDIS_TOKEN_2
         sync: false
-      # Optional JSON standby pool for additional free databases:
-      # [{"url":"https://db3.upstash.io","token":"..."}]
+      - key: UPSTASH_REDIS_URL_3
+        sync: false
+      - key: UPSTASH_REDIS_TOKEN_3
+        sync: false
+      - key: UPSTASH_REDIS_URL_4
+        sync: false
+      - key: UPSTASH_REDIS_TOKEN_4
+        sync: false
+      # Optional JSON standby pool for additional free databases beyond the
+      # indexed entries. The runtime accepts indexed entries through _16.
+      # [{"url":"https://db5.upstash.io","token":"..."}]
       - key: UPSTASH_REDIS_ACCOUNTS
         sync: false
       - key: R2_ENDPOINT

@@ -27,12 +27,12 @@ const ORDER = ['qobuz', 'deezer', 'tidal', 'spotify', 'apple', 'amazon'];
 const MOBILE_LABELS: Record<string, string> = { apple: 'Apple', amazon: 'Amazon' };
 const STATE_META: Record<PlatformStatus['state'], { label: string; dot: string; text: string }> = {
     pro: { label: 'Pro', dot: 'bg-emerald-500', text: 'text-emerald-600 dark:text-emerald-400' },
-    free: { label: 'Free', dot: 'bg-amber-500', text: 'text-amber-600 dark:text-amber-400' },
+    free: { label: 'Limited', dot: 'bg-amber-500', text: 'text-amber-600 dark:text-amber-400' },
     mixed: { label: 'Mixed', dot: 'bg-sky-500', text: 'text-sky-600 dark:text-sky-400' },
     unknown: { label: 'Unverified', dot: 'bg-zinc-400', text: 'text-muted-foreground' },
     limited: { label: 'Limited', dot: 'bg-orange-500', text: 'text-orange-600 dark:text-orange-400' },
     invalid: { label: 'Expired', dot: 'bg-red-500', text: 'text-red-600 dark:text-red-400' },
-    none: { label: 'No account', dot: 'bg-muted-foreground/40', text: 'text-muted-foreground' }
+    none: { label: 'Unconfigured', dot: 'bg-muted-foreground/40', text: 'text-muted-foreground' }
 };
 
 const ago = (ts?: number) => {
