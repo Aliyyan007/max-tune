@@ -589,7 +589,7 @@ development (only while it is on).
 - Browser job polling and worker progress mirroring are smoothed rather than
   Redis-precision streams: production byte counters mirror at most 1/sec/job,
   capacity snapshots cache for 5s, queue positions for 3s, and browser polling
-  uses 650ms/1000ms intervals. Do not tighten these without accounting for the
+  uses 1s/2s intervals. Do not tighten these without accounting for the
   500k commands/month free-tier ceiling.
 - Render free-tier workers default to `WORKER_CONCURRENCY=3`. Do not lower that
   default; document conservative measurement-based increases for larger hosts.

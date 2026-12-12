@@ -610,7 +610,7 @@ async function processClaim(claim: NonNullable<Awaited<ReturnType<typeof dequeue
                 }
             })
             .catch(() => {});
-    }, 2000);
+    }, Math.max(1_000, Number(process.env.WORKER_CANCEL_POLL_MS ?? 5_000) || 5_000));
     const hb = setInterval(() => {
         touchInflight(id, WORKER_ID, LEASE_MS, token).then((ok) => {
             // If the lease was lost, another worker may legitimately own the job

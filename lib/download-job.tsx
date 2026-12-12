@@ -306,7 +306,7 @@ function watchJob(
                     setStatusBar((prev) => ({ ...prev, description: p.error ?? 'Download failed', shortDesc: 'Failed', icon: XCircle, iconClass: '', iconNode: undefined }));
                     return finish(p);
                 }
-                setTimeout(poll, p.stage === 'queued' ? 1000 : 650);
+                setTimeout(poll, p.stage === 'queued' ? 2000 : 1000);
                 return;
             } catch (e) {
                 if (e instanceof AxiosError && e.response?.status === 404 && Date.now() - startedAt > 6000) return finish(false);
