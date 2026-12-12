@@ -122,7 +122,7 @@ services:
     name: max-tune
     runtime: node
     plan: free
-    buildCommand: npm ci && npm run build && npm prune --omit=dev
+    buildCommand: env -u NODE_OPTIONS npm ci && env -u NODE_OPTIONS npm run build && npm prune --omit=dev
     startCommand: npx next start -p $PORT
     healthCheckPath: /api/health
     envVars:
@@ -142,7 +142,7 @@ services:
     name: max-tune-worker
     runtime: node
     plan: free
-    buildCommand: npm ci && npm run build:worker && bash tools/provision-worker.sh && npm prune --omit=dev
+    buildCommand: env -u NODE_OPTIONS npm ci && env -u NODE_OPTIONS npm run build:worker && bash tools/provision-worker.sh && npm prune --omit=dev
     startCommand: node worker.mjs
     healthCheckPath: /ready
     envVars:
