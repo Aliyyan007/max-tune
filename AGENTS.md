@@ -81,6 +81,17 @@ Max Tune is Aliyyan's substantial multi-platform evolution of the original Qobuz
   not playback accounts — Spotify full audio still uses the single connected
   OAuth/native session.
 
+## Theme CSS
+
+- Theme variable scopes (`.dark`, `.purple`, `.pink`, etc.) in `app/globals.css`
+  must remain outside Tailwind's `@layer` blocks. Tailwind v3 tree-shakes custom
+  layered selectors according to scanned content, while these classes are applied
+  dynamically by `next-themes` and the admin-controlled default. When the color
+  names stopped appearing in scanned TSX files, `.purple` and `.pink` were omitted
+  from production CSS and those themes silently fell back to the light `:root`
+  variables. Do not move the theme scopes back into `@layer` unless every dynamic
+  theme class is explicitly safelisted and the compiled CSS is checked.
+
 ## Local run quirks (Windows, apostrophe in path)
 
 - The project path contains `'`. The upstream `next-metadata-route-loader`
