@@ -725,6 +725,27 @@ async function processClaim(claim: NonNullable<Awaited<ReturnType<typeof dequeue
     }
 }
 
+const REGISTRY_STALE_MS = Math.max(90_000, Number(process.env.WORKER_REGISTRY_HEARTBEAT_MS ?? 45_000) * 2.5 || 112_500);
+const REGISTRY_CLEANUP_LUA = `
+local now = tonumber(ARGV[1])
+local staleMs = tonumber(ARGV[2])
+local removed = 0
+for _, id in ipairs(redis.call('HKEYS', KEYS[1])) do
+  local raw = redis.call('HGET', KEYS[1], id)
+  local at = 0
+  if raw then
+    local ok, decoded = pcall(cjson.decode, raw)
+    if ok and decoded and decoded.at then at = tonumber(decoded.at) or 0 end
+  end
+  if at <= 0 or now - at > staleMs then
+    redis.call('HDEL', KEYS[1], id)
+    removed = removed + 1
+  end
+end
+return removed
+`;
+let lastRegistryCleanup = 0;
+
 async function workerRegistryHeartbeat() {
     await cmd('HSET', 'workers', WORKER_ID, JSON.stringify({
         id: WORKER_ID,
@@ -742,6 +763,11 @@ async function workerRegistryHeartbeat() {
         publicUrl: (process.env.WORKER_SELF_URL ?? process.env.WORKER_PUBLIC_URL ?? '').trim().replace(/\/+$/, '') || undefined,
         at: Date.now()
     })).catch(() => {});
+    if (Date.now() - lastRegistryCleanup > 5 * 60_000) {
+        lastRegistryCleanup = Date.now();
+        const removed = await cmd('EVAL', REGISTRY_CLEANUP_LUA, 1, 'workers', Date.now(), REGISTRY_STALE_MS).catch(() => 0);
+        if (Number(removed) > 0) console.log(`[worker] registry cleanup removed ${Number(removed)} stale entr${Number(removed) === 1 ? 'y' : 'ies'}`);
+    }
 }
 
 // Render free tier only offers web services — the worker must bind a port or
@@ -882,6 +908,7 @@ async function main() {
 
     const drainDeadline = Date.now() + 30_000;
     while (active && Date.now() < drainDeadline) await sleep(250);
+    await cmd('HDEL', 'workers', WORKER_ID).catch(() => 0);
     server.close();
     console.log(`[worker] stopped — active=${active}`);
     process.exit(active ? 1 : 0);
