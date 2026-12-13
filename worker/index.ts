@@ -41,7 +41,7 @@ const IDLE_POLL_MAX_MS = Math.max(2_000, Number(process.env.WORKER_IDLE_POLL_MAX
 const CONFIG_SYNC_INTERVAL_MS = Math.max(60_000, Number(process.env.WORKER_CONFIG_SYNC_INTERVAL_MS ?? 5 * 60_000) || 5 * 60_000);
 const REGISTRY_HEARTBEAT_MS = Math.max(15_000, Number(process.env.WORKER_REGISTRY_HEARTBEAT_MS ?? 45_000) || 45_000);
 const CONCURRENCY = Math.max(1, Number(process.env.WORKER_CONCURRENCY ?? 3) || 3);
-const MAX_ATTEMPTS = Math.max(1, Number(process.env.JOB_MAX_ATTEMPTS ?? 3));
+const MAX_ATTEMPTS = Math.max(1, Number(process.env.JOB_MAX_ATTEMPTS ?? 5));
 const INLINE_RESULT_MAX = 8 * 1024 * 1024;
 const WORKER_ID = `${os.hostname()}-${process.pid}-${Math.random().toString(16).slice(2, 8)}`;
 
@@ -174,7 +174,7 @@ type LiveSession = {
 };
 const liveSessions = new Map<string, LiveSession>();
 const LIVE_SESSION_TTL_MS = Number(process.env.LIVE_SESSION_TTL_MS ?? 10 * 60 * 1000);
-const LIVE_IDLE_CLEANUP_MS = Number(process.env.LIVE_IDLE_CLEANUP_MS ?? 45 * 1000);
+const LIVE_IDLE_CLEANUP_MS = Number(process.env.LIVE_IDLE_CLEANUP_MS ?? 5 * 60 * 1000);
 const LIVE_STREAM_IDLE_TIMEOUT_MS = Number(process.env.LIVE_STREAM_IDLE_TIMEOUT_MS ?? 10 * 60 * 1000);
 const LIVE_STREAM_MAX_DURATION_MS = Number(process.env.LIVE_STREAM_MAX_DURATION_MS ?? 2 * 60 * 60 * 1000);
 const LIVE_MAX_STREAMS = Math.max(1, Number(process.env.LIVE_MAX_STREAMS ?? 6));
@@ -281,6 +281,22 @@ async function handleLiveRequest(req: http.IncomingMessage, res: http.ServerResp
         // their release path performs the cleanup instead.
         if (session && session.activeStreams === 0) destroyLiveSession(session);
         const j = await jobGet(id).catch(() => null);
+        // Browser download managers retry the ORIGINAL worker URL after a
+        // network drop. The staged lane may already have been cleaned once R2
+        // publication finished; instead of condemning that retry with 410,
+        // redirect it to the durable published object. Range is re-sent across
+        // the redirect by the browser, so an interrupted download can resume.
+        if (j?.stage === 'done') {
+            const objectKey = j.resultJson && typeof j.resultJson === 'object' ? String((j.resultJson as any).objectKey ?? '') : '';
+            const published = objectKey && j.resultName
+                ? presignGet(objectKey, String(j.resultName), 6 * 3600)
+                : typeof j.resultUrl === 'string' ? j.resultUrl : '';
+            if (published) {
+                res.writeHead(302, { ...liveCorsHeaders(), Location: published, 'X-Live-Artifact': 'published-fallback' });
+                res.end();
+                return;
+            }
+        }
         const terminal = j?.stage === 'done' || j?.stage === 'error';
         sendLiveJson(res, terminal ? 410 : 202, {
             ok: false,
@@ -689,7 +705,7 @@ async function processClaim(claim: NonNullable<Awaited<ReturnType<typeof dequeue
             }
         } else if (attempt < MAX_ATTEMPTS && retriableFailure(e)) {
             metrics.retried++;
-            const backoff = Math.min(30_000, 2000 * 2 ** Math.max(0, attempt - 1));
+            const backoff = Math.min(90_000, 2000 * 2 ** Math.max(0, attempt - 1));
             const retryWake = setTimeout(signalWake, Math.min(backoff + 250, 60_000));
             retryWake.unref?.();
             await retryJob(id, msg, backoff, token).catch(async () => {

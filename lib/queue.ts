@@ -589,7 +589,7 @@ end
 return recovered
 `;
 
-export async function recoverStaleJobs(queue: string, limit = 20, maxAttempts = Number(process.env.JOB_MAX_ATTEMPTS ?? 3)): Promise<number> {
+export async function recoverStaleJobs(queue: string, limit = 20, maxAttempts = Number(process.env.JOB_MAX_ATTEMPTS ?? 5)): Promise<number> {
     if (!queueEnabled()) return 0;
     return Number((await evalScript(RECOVER_LUA, [queue, INFLIGHT], [Date.now(), limit, maxAttempts])) ?? 0);
 }
@@ -624,7 +624,7 @@ export type JobClaim = { id: string; payload: any; kind: string; attempt: number
 
 export async function dequeueJob(queues: string[], workerId: string, leaseMs = LEASE_MS): Promise<JobClaim | null> {
     if (!queueEnabled() || !queues.length) return null;
-    const maxAttempts = Math.max(1, Number(process.env.JOB_MAX_ATTEMPTS ?? 3) || 3);
+    const maxAttempts = Math.max(1, Number(process.env.JOB_MAX_ATTEMPTS ?? 5) || 5);
     // A skipped/missing id can sit ahead of valid work after a previous crash —
     // keep popping until the queues are empty or a real claim is made.
     for (let spins = 0; spins < 20; spins++) {

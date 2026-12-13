@@ -168,8 +168,12 @@ export function classifyDlError(e: any): DownloadErrorKind {
 
 // transient upstream hiccups (CDN mid-read ECONNRESET, edge 5xx) shouldn't kill
 // a whole job — bounded retry with light backoff on every buffer fetch.
-const RETRYABLE_NET = /ECONNRESET|ECONNABORTED|ETIMEDOUT|EPIPE|ENETRESET|ENETUNREACH|ENOTFOUND|EAI_AGAIN|socket|terminated/i;
-async function axiosBuf(url: string, headers: Record<string, string> = {}, timeout = 300000, tries = 3): Promise<Buffer> {
+const RETRYABLE_NET = /ECONNRESET|ECONNABORTED|ETIMEDOUT|ECONNREFUSED|EHOSTUNREACH|EPIPE|ENETRESET|ENETUNREACH|ENOTFOUND|EAI_AGAIN|socket|terminated|fetch failed|network/i;
+const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
+const retryBackoffMs = (attempt: number, base = 1000, cap = 15000) =>
+    Math.min(cap, base * 2 ** Math.max(0, attempt - 1)) + Math.floor(Math.random() * 250);
+const positiveIntEnv = (name: string, fallback: number) => Math.max(1, Number(process.env[name] ?? fallback) || fallback);
+async function axiosBuf(url: string, headers: Record<string, string> = {}, timeout = 300000, tries = positiveIntEnv('UPSTREAM_BUFFER_RETRIES', 8)): Promise<Buffer> {
     let last: any;
     for (let i = 0; i < tries; i++) {
         try {
@@ -177,9 +181,9 @@ async function axiosBuf(url: string, headers: Record<string, string> = {}, timeo
             return Buffer.from(r.data);
         } catch (e: any) {
             last = e;
-            const retriable = RETRYABLE_NET.test(String(e?.code ?? '') + ' ' + String(e?.message ?? '')) || (e?.response?.status ?? 0) >= 500;
+            const retriable = RETRYABLE_NET.test(String(e?.code ?? '') + ' ' + String(e?.message ?? '')) || [408, 429].includes(e?.response?.status) || (e?.response?.status ?? 0) >= 500;
             if (!retriable || i === tries - 1) throw e;
-            await new Promise((r) => setTimeout(r, 400 * (i + 1)));
+            await sleepMs(retryBackoffMs(i + 1));
         }
     }
     throw last;
@@ -288,8 +292,8 @@ async function resilientStream(
     fetchFrom: (from: number) => Promise<{ stream: Readable; length: number; contentType: string; status: number }>,
     opts: { total?: number; maxReconnects?: number; tailPad?: number; signal?: AbortSignal } = {}
 ): Promise<{ stream: Readable; length: number; contentType: string }> {
-    const MAX_RECONNECTS = opts.maxReconnects ?? 4;
-    const IDLE_MS = 60000;
+    const MAX_RECONNECTS = opts.maxReconnects ?? positiveIntEnv('UPSTREAM_MAX_RECONNECTS', 16);
+    const IDLE_MS = positiveIntEnv('UPSTREAM_IDLE_MS', 120000);
     const out = new Readable({
         read() {
             cur?.resume();
@@ -299,6 +303,7 @@ async function resilientStream(
             // otherwise a discarded upstream keeps downloading in background
             ended = true;
             stopIdle();
+            if (reconnectTimer) clearTimeout(reconnectTimer);
             try {
                 cur?.destroy();
             } catch {}
@@ -313,6 +318,7 @@ async function resilientStream(
     let connecting = false; // serialize connect() — a stalled connect + resume() mustn't double-open
     let skip = 0; // bytes to drop from the replayed stream (server ignored Range)
     let idle: NodeJS.Timeout | null = null;
+    let reconnectTimer: NodeJS.Timeout | null = null;
     let contentType = '';
 
     const resetIdle = () => {
@@ -389,6 +395,7 @@ async function resilientStream(
     const finish = () => {
         ended = true;
         stopIdle();
+        if (reconnectTimer) clearTimeout(reconnectTimer);
         out.push(null);
     };
 
@@ -407,16 +414,39 @@ async function resilientStream(
         try {
             cur?.destroy();
         } catch {}
-        if (opts.signal?.aborted || reconnects++ >= MAX_RECONNECTS) {
+        if (reconnectTimer || connecting) return; // a delayed/in-flight reconnect is already armed
+        if (opts.signal?.aborted || reconnects >= MAX_RECONNECTS) {
             ended = true;
             stopIdle();
-            out.destroy(opts.signal?.aborted ? new Error('cancelled') : new Error(`upstream dropped — ${reconnects - 1} reconnects exhausted${why?.message ? `: ${why.message}` : ''}`));
+            out.destroy(opts.signal?.aborted ? new Error('cancelled') : new Error(`upstream dropped — ${reconnects} reconnects exhausted${why?.message ? `: ${why.message}` : ''}`));
             return;
         }
-        connect(received).catch((e) => resume(e));
+        reconnects++;
+        // A dropped client/server network often makes connect() fail instantly.
+        // Without spacing, all reconnect budget was consumed in seconds — long
+        // before a normal outage recovered. Back off and keep the job alive.
+        const delay = retryBackoffMs(reconnects);
+        console.warn(`[upstream] retry ${reconnects}/${MAX_RECONNECTS} in ${Math.round(delay / 100) / 10}s`);
+        reconnectTimer = setTimeout(() => {
+            reconnectTimer = null;
+            connect(received).catch((e) => resume(e));
+        }, delay);
     };
 
-    await connect(0);
+    // Initial connects get a smaller version of the same patience. Mid-stream
+    // reconnects are cheaper because Range resume preserves prior bytes, but a
+    // brief outage before the first byte should not immediately kill the job.
+    const initialTries = Math.min(6, MAX_RECONNECTS);
+    for (let attempt = 1; ; attempt++) {
+        try {
+            await connect(0);
+            break;
+        } catch (e: any) {
+            const retriable = RETRYABLE_NET.test(String(e?.code ?? '') + ' ' + String(e?.message ?? '')) || [408, 429].includes(e?.response?.status) || (e?.response?.status ?? 0) >= 500;
+            if (!retriable || attempt >= initialTries) throw e;
+            await sleepMs(retryBackoffMs(attempt));
+        }
+    }
     return { stream: out, length: total, contentType };
 }
 
@@ -507,7 +537,7 @@ function dashSegmentUrls(mpd: string): { init: string; segs: string[] } {
     return { init, segs };
 }
 
-const SEG_TRIES = 3;
+const SEG_TRIES = positiveIntEnv('DASH_SEGMENT_RETRIES', 8);
 
 // Buffered DASH for the legacy stream-audio preview route — same generator,
 // drained to memory (was a third hand-copied assembler with the same
@@ -525,7 +555,7 @@ async function fetchSeg(url: string, tries = SEG_TRIES): Promise<Buffer> {
             return Buffer.from((await axios.get(url, { responseType: 'arraybuffer', timeout: 30000 })).data);
         } catch (e) {
             last = e;
-            await new Promise((r) => setTimeout(r, 300 * (i + 1)));
+            await sleepMs(retryBackoffMs(i + 1));
         }
     }
     throw last;

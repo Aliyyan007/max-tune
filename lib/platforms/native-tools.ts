@@ -15,7 +15,7 @@ import { AccountCapacityError, accountCapacityPollMs } from '@/lib/account-sched
 
 export type NativeResult = { file: string; size: number; format: string };
 
-const TIMEOUT_MS = 300000; // 5 min — downloads can be slow
+const TIMEOUT_MS = 600000; // 10 min — slow downloads and transient network recovery
 const AMDL_MAX_MEMORY_LIMIT_MB = Math.max(1, Number(process.env.AMDL_MAX_MEMORY_LIMIT_MB ?? 1) || 1);
 
 function sanitizeToolLog(s: string): string {
@@ -1346,11 +1346,21 @@ async function fetchAmazonStream(stream: AmazonStream, dest: string): Promise<nu
             const PARTS = 6;
             for (let i = 0; i < ranges.length; i += PARTS) {
                 const batch = ranges.slice(i, i + PARTS);
-                const parts = await Promise.all(
-                    batch.map((r) =>
-                        axios.get(stream.base_url!, { headers: { Range: `bytes=${r}` }, responseType: 'arraybuffer', timeout: 120000 })
-                    )
-                );
+                const getRange = async (range: string) => {
+                    let last: any = null;
+                    for (let attempt = 0; attempt < 8; attempt++) {
+                        try {
+                            return await axios.get(stream.base_url!, { headers: { Range: `bytes=${range}` }, responseType: 'arraybuffer', timeout: 180000 });
+                        } catch (e: any) {
+                            last = e;
+                            const transient = /ECONNRESET|ECONNABORTED|ETIMEDOUT|ECONNREFUSED|EPIPE|ENETRESET|ENETUNREACH|socket|terminated|fetch failed|network/i.test(String(e?.code ?? '') + ' ' + String(e?.message ?? '')) || [408, 429].includes(e?.response?.status) || (e?.response?.status ?? 0) >= 500;
+                            if (!transient || attempt === 7) throw e;
+                            await sleep(Math.min(15000, 1000 * 2 ** attempt));
+                        }
+                    }
+                    throw last;
+                };
+                const parts = await Promise.all(batch.map((r) => getRange(r)));
                 for (let j = 0; j < parts.length; j++) {
                     const [start] = batch[j].split('-').map(Number);
                     fs.writeSync(fd, Buffer.from(parts[j].data), 0, parts[j].data.byteLength, start);
@@ -1366,7 +1376,7 @@ async function fetchAmazonStream(stream: AmazonStream, dest: string): Promise<nu
     // Whole-file fallback: stream to disk. The previous arraybuffer path held
     // the complete encrypted track in worker memory before writing it, which is
     // exactly what the production file-backed pipeline is designed to avoid.
-    const res = await axios.get(stream.base_url, { responseType: 'stream', timeout: 180000 });
+    const res = await axios.get(stream.base_url, { responseType: 'stream', timeout: 300000 });
     let total = 0;
     res.data.on('data', (chunk: Buffer) => {
         total += chunk.length;

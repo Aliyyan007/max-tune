@@ -28,8 +28,8 @@ Max Tune is Aliyyan's substantial multi-platform evolution of the original Qobuz
   EVERY path supports Range-resume. Resolver claims are never trusted — the
   real container is sniffed from magic bytes (`sniffExt`) before the output
   ext is chosen. Plain-URL sources are wrapped in `resilientStream`
-  (Range-reconnect on CDN drops + 60s idle watchdog; the reconnect path is
-  serialized and dedups a full-replay response). Deezer's CDN CL can
+  (Range-reconnect on CDN drops + 120s idle watchdog; reconnects are
+  serialized, spaced with exponential backoff, and dedup a full-replay response). Deezer's CDN CL can
   over-promise ~4B (`tailPad`) and `Blowfish.PADDING.NULL` strips trailing
   zeros per block — decoded blocks must be re-padded to 2048. All stream
   chains use `stream.pipeline` — bare `.pipe()` was the crash-on-error and
@@ -287,7 +287,10 @@ development (only while it is on).
   honest plan or per-track availability failures, not token-refresh bugs.
   Track rows lack ISRC — honest gap.
 - **Downloads** — upstream byte fetches retry transient net errors
-  (`axiosBuf` in server-download.ts: ECONNRESET/ETIMEDOUT/5xx, 3 tries). A CDN
+  (`axiosBuf` in server-download.ts: ECONNRESET/ETIMEDOUT/5xx, 8 backoff-spaced
+  tries by default). Plain-URL streams default to 16 Range reconnects with a
+  120s idle watchdog; completed live-lane artifacts remain available for 5min
+  and dead lanes redirect browser retries to the durable R2 artifact. A CDN
   mid-read reset previously killed whole album zips.
 
 ## Known credential-dependent behavior
