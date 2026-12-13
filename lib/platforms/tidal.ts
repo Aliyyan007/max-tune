@@ -523,7 +523,83 @@ async function invalidateRetiredTidalSession(ctx: RequestContext): Promise<void>
     } catch {}
 }
 
+type TidalV2Format = 'FLAC_HIRES' | 'FLAC' | 'AACLC' | 'HEAACV1';
+
+async function resolveTidalV2Format(trackId: string, format: TidalV2Format, ctx: RequestContext) {
+    const params = new URLSearchParams({ adaptive: 'false', manifestType: 'MPEG_DASH', uriScheme: 'DATA', usage: 'PLAYBACK' });
+    params.append('formats', format);
+    const res = await axios.get(`https://openapi.tidal.com/v2/trackManifests/${trackId}?${params}`, {
+        headers: { ...headers(ctx), accept: 'application/vnd.api+json' },
+        timeout: 20000
+    });
+    const attrs = res.data?.data?.attributes ?? {};
+    const presentation = attrs.trackPresentation ?? attrs.assetPresentation;
+    if (presentation && presentation !== 'FULL') {
+        throw new DownloadError('entitlement', `Tidal only offers a ${presentation} asset for this track`);
+    }
+    if (attrs.drmData) {
+        throw new DownloadError('entitlement', `Tidal protects the ${format} tier with licensed playback; trying a lower authorized tier`);
+    }
+    const returned = Array.isArray(attrs.formats) ? attrs.formats.map(String) : [];
+    if (returned.length && !returned.includes(format)) {
+        throw new DownloadError('entitlement', `Tidal substituted ${returned.join('/')} for the requested ${format} tier`);
+    }
+    const uri = String(attrs.uri ?? '');
+    const comma = uri.indexOf(',');
+    if (!uri.startsWith('data:application/dash+xml') || comma < 0) throw new Error('Tidal returned no inline DASH manifest');
+    const raw = Buffer.from(uri.slice(comma + 1), 'base64').toString('utf8');
+    if (/<ContentProtection[\s/>]/i.test(raw)) {
+        throw new DownloadError('entitlement', `Tidal protects the ${format} tier with DRM; no unprotected full stream is available for this account`);
+    }
+    const codec = raw.match(/codecs="([^"]+)"/)?.[1] ?? '';
+    return { url: undefined, dashManifest: raw, format: (/flac/i.test(codec) ? 'flac' : 'mp4') as 'flac' | 'mp4', direct: false };
+}
+
 export async function resolveTidalTrack(trackId: string, quality: QualityId, ctx: RequestContext) {
+    await getTidalSession(ctx);
+    const v2Formats: TidalV2Format[] = quality === '27' ? ['FLAC_HIRES', 'FLAC', 'AACLC', 'HEAACV1'] : quality === '7' ? ['FLAC', 'AACLC', 'HEAACV1'] : ['AACLC', 'HEAACV1'];
+    let v2Err: any = null;
+    for (const format of v2Formats) {
+        try {
+            return await resolveTidalV2Format(trackId, format, ctx);
+        } catch (e: any) {
+            v2Err = e;
+            const status = Number(e?.response?.status ?? 0);
+            if (status === 401) {
+                const token = ctx.tokens.tidalToken;
+                if (token) {
+                    badTokens.add(token);
+                    sessionCache.delete(token);
+                    reportToken('tidal', token, false, 'invalid/expired Tidal playback token');
+                }
+                throw new DownloadError('auth', 'Tidal rejected the stored playback session. Reconnect once through Admin → Connect Tidal, then retry the download', { noPreviewFallback: true });
+            }
+            if (e instanceof DownloadError) {
+                v2Err = e;
+                continue;
+            }
+            if (status === 403 || status === 404 || status === 409 || status === 422) {
+                v2Err = new DownloadError('entitlement', `Tidal ${format} tier is unavailable for this account or track`);
+                continue;
+            }
+            if (!status || status >= 500 || /ECONNRESET|ECONNABORTED|ETIMEDOUT|timeout|socket|fetch failed/i.test(String(e?.code ?? '') + ' ' + String(e?.message ?? ''))) {
+                throw new DownloadError('network', `Tidal v2 manifest resolution for ${format} failed transiently: ${e?.message ?? 'network error'}`);
+            }
+        }
+    }
+
+    // Keep the legacy mobile playback endpoint as a compatibility fallback:
+    // some account/client combinations still expose an unencrypted BTS stream
+    // there while the newer manifest service is rolling out unevenly.
+    try {
+        return await resolveTidalTrackLegacy(trackId, quality, ctx);
+    } catch (legacyErr: any) {
+        if (v2Err instanceof DownloadError && v2Err.kind === 'auth') throw v2Err;
+        throw legacyErr;
+    }
+}
+
+async function resolveTidalTrackLegacy(trackId: string, quality: QualityId, ctx: RequestContext) {
     const { countryCode } = await getTidalSession(ctx);
     const wanted = quality === '27' ? ['HI_RES_LOSSLESS', 'LOSSLESS', 'HIGH', 'LOW'] : quality === '7' ? ['LOSSLESS', 'HIGH', 'LOW'] : ['HIGH', 'LOW'];
     let lastErr: any = null;

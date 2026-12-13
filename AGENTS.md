@@ -315,9 +315,17 @@ development (only while it is on).
   the user must reconnect once; refreshing cannot migrate a refresh token
   across OAuth clients. This operator-actionable auth failure deliberately
   bypasses preview fallback so the reconnect instruction is not hidden behind
-  a 30-second artifact. Some high tiers may answer `application/vnd.tidal.emu`
-  with a license token — treat that as a deterministic DRM boundary and descend
-  only to lower authorized unprotected tiers. **Amazon** free-tier tokens surface
+  a 30-second artifact. Playback resolution now prefers the current v2
+  `openapi.tidal.com/v2/trackManifests/{id}` JSON:API endpoint with one
+  format per request (`FLAC_HIRES`/`FLAC`/`AACLC`/`HEAACV1`,
+  `manifestType=MPEG_DASH`, `uriScheme=DATA`, `usage=PLAYBACK`,
+  `Accept: application/vnd.api+json`). The endpoint returns
+  `data.attributes.uri` as a data URL; format-specific requests keep one DASH
+  representation so the legacy segment assembler remains valid. The legacy v1
+  postpaywall endpoint is only a compatibility fallback. Some high tiers may
+  answer `application/vnd.tidal.emu` with a license token — treat that as a
+  deterministic DRM boundary and descend only to lower authorized unprotected
+  tiers. **Amazon** free-tier tokens surface
   the platform's own eligibility/entitlement error — honest failure, not a bug.
 
 ## Normalization pitfalls (hard-won)
