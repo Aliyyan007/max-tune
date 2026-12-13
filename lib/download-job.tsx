@@ -68,13 +68,20 @@ const artifactBaseName = (name: string | undefined, fallback = 'download') => {
     const clean = String(name ?? '').trim();
     return (clean || fallback).slice(0, 240);
 };
-const presentString = (value: unknown): string | undefined => {
+const presentString = (value: unknown, max = 500): string | undefined => {
     const clean = String(value ?? '').trim();
-    return clean || undefined;
+    return clean ? clean.slice(0, max) : undefined;
 };
+const requiredString = (value: unknown, fallback: string, max = 700) => presentString(value, max) ?? fallback;
 const positiveNumber = (value: unknown): number | undefined => {
     const n = Number(value);
-    return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined;
+    return Number.isFinite(n) && n > 0 ? n : undefined;
+};
+const positiveInteger = (value: unknown): number | undefined => {
+    const n = positiveNumber(value);
+    if (!n) return undefined;
+    const integer = Math.floor(n);
+    return integer > 0 && integer <= 100000 ? integer : undefined;
 };
 
 // Account-tier evidence changes slowly (the server itself caches expensive
@@ -604,22 +611,22 @@ export const createDownloadJob = async (
                         source,
                         id: String(track.id),
                         quality: MAX_QUALITY,
-                        title: formatTitle(track) || 'Unknown title',
-                        artist: formatArtists(track) || 'Various Artists',
-                        album: formatTitle(album ?? track) || formatTitle(track) || 'Unknown album',
+                        title: requiredString(formatTitle(track), 'Unknown title'),
+                        artist: requiredString(formatArtists(track), 'Various Artists'),
+                        album: requiredString(formatTitle(album ?? track) || formatTitle(track), 'Unknown album'),
                         // Provider adapters use zero/empty values for unknown
                         // metadata. Those are absence, not validation failures —
                         // omit them rather than rejecting the whole download.
-                        trackNum: positiveNumber(track.track_number),
-                        discNum: positiveNumber(track.media_number),
-                        genre: presentString(album?.genre?.name),
-                        date: presentString(album?.release_date_original),
-                        year: presentString(album?.release_date_original) ? String(new Date(album.release_date_original).getFullYear()) : undefined,
-                        label: presentString(album?.label?.name),
-                        copyright: presentString(track.copyright),
-                        isrc: presentString(track.isrc),
-                        upc: presentString(album?.upc),
-                        artUrl: presentString(album?.image?.large ?? (track as any).image?.large),
+                        trackNum: positiveInteger(track.track_number),
+                        discNum: positiveInteger(track.media_number),
+                        genre: presentString(album?.genre?.name, 300),
+                        date: presentString(album?.release_date_original, 100),
+                        year: presentString(album?.release_date_original, 100) ? String(new Date(album.release_date_original).getFullYear()).slice(0, 20) : undefined,
+                        label: presentString(album?.label?.name, 300),
+                        copyright: presentString(track.copyright, 500),
+                        isrc: presentString(track.isrc, 40),
+                        upc: presentString(album?.upc, 40),
+                        artUrl: presentString(album?.image?.large ?? (track as any).image?.large, 4096),
                         filename: artifactBaseName(formattedTitle, 'track'),
                         applyMeta: settings.applyMetadata,
                         codec: eff.outputCodec,
@@ -628,7 +635,7 @@ export const createDownloadJob = async (
                         // precedence server-side; the token pool covers the unconfigured case
                         tokens: getServiceTokens() as Record<string, string>,
                         country,
-                        duration: track.duration,
+                        duration: positiveNumber(track.duration),
                         albumArtSize: settings.albumArtSize,
                         albumArtQuality: settings.albumArtQuality,
                         // Notification routing only — stripped from the validated
