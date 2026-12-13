@@ -4,7 +4,8 @@ import fs from 'fs';
 import { Zip, AsyncZipDeflate } from 'fflate';
 import { adapters, apiError } from '@/lib/platforms';
 import { stageToFile, specFromTrack, normalizeArtUrl, setProgress, getProgress, pipelineSlots, fetchArtworkBuf, probeFileDuration, processArtworkBuf } from '@/lib/server-download';
-import { queueEnabled, enqueueJob, jobGet, jobSet, jobExpire, publicJobView, cmd, queuePosition, queueCapacitySnapshot } from '@/lib/queue';
+import { queueEnabled, enqueueJob, jobGet, jobSet, jobExpire, publicJobView, cmd, queuePosition } from '@/lib/queue';
+import { queueCapacitySnapshotLive } from '@/lib/apple-capacity';
 import { cacheEnabled, cacheGet, presignGet, zipCacheKeyFor } from '@/lib/download-cache';
 import { parseAlbumZipSpec } from '@/lib/download-spec';
 import type { AlbumZipSpec } from '@/lib/album-zip-produce';
@@ -99,7 +100,7 @@ export async function POST(request: NextRequest) {
             void notifyWorkersWake().catch(() => {});
             const created = await jobGet(id).catch(() => null);
             const qp = created?.stage === 'queued' ? await queuePosition(id, String(created.queue ?? '')).catch(() => undefined) : undefined;
-            const capacity = await queueCapacitySnapshot().catch(() => null);
+            const capacity = await queueCapacitySnapshotLive().catch(() => null);
             return NextResponse.json({
                 success: true,
                 data: {

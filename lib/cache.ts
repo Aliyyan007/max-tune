@@ -6,6 +6,18 @@ interface CacheEntry<T> {
     bytes: number;
 }
 
+function estimateBytes(value: unknown): number {
+    try {
+        const serialized = JSON.stringify(value);
+        if (!serialized) return 4096;
+        // V8 stores typical JSON strings as UTF-16. Cap the estimate so one
+        // pathological/provider-malformed object cannot evict the whole cache.
+        return Math.min(1024 * 1024, serialized.length * 2 + 256);
+    } catch {
+        return 64 * 1024;
+    }
+}
+
 export class ApiCache<T = any> {
     private map: Map<string, CacheEntry<T>>;
     private inflight = new Map<string, Promise<T>>();
@@ -31,7 +43,8 @@ export class ApiCache<T = any> {
         return e.value;
     }
 
-    set(key: string, value: T, bytes = 4096) {
+    set(key: string, value: T, bytes?: number) {
+        bytes ??= estimateBytes(value);
         const old = this.map.get(key);
         if (old) this.bytes -= old.bytes;
         this.map.set(key, { value, at: Date.now(), bytes });

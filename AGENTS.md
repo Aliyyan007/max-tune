@@ -473,9 +473,13 @@ development (only while it is on).
   routed per-job to the producing worker via `liveUrlForJobRouted` in `lib/live-download.ts`;
   stale entries (>90s) fall back to the static single-worker URL. Inflight caps are
   per-capability: the claim Lua counts inflight jobs per queue lane and enforces
-  `GLOBAL_MAX_INFLIGHT_GENERIC`/`GLOBAL_MAX_INFLIGHT_APPLE` (both default to
-  `GLOBAL_MAX_INFLIGHT`); reported capacity is the sum of lanes. Scale the apple
-  lane with decryptor count, never worker count.
+  measured lane caps. Generic capacity auto-sums fresh registered workers'
+  `WORKER_CONCURRENCY` unless `GLOBAL_MAX_INFLIGHT_GENERIC` is explicitly set;
+  apple capacity is the lower of worker Apple slots and registered/static decryptor
+  capacity unless `GLOBAL_MAX_INFLIGHT_APPLE` is explicitly set. Atomic wrapper
+  leases remain the correctness boundary; `GLOBAL_MAX_INFLIGHT` is only the
+  cold-start/static fallback. One weak GCP decryptor therefore means one Apple
+  decryption, while two 3-slot workers can run up to six generic jobs.
 - **`worker-standalone/`** is a self-contained deployable artifact repo: prebuilt
   `worker.mjs` (its only non-builtin runtime dependencies are `ffmpeg-static` and
   `sharp`; both are esbuild externals — verify boot after changing dynamic imports),

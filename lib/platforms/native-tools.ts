@@ -9,11 +9,12 @@ import os from 'os';
 import ffmpegPath from 'ffmpeg-static';
 import { amazonSegmentRanges } from '@/lib/amazon-ranges';
 import { scanFileDecode } from '@/lib/audio-decode-validation';
+import { probeAudioStreamInfo, appleQualityLabel, type AudioStreamInfo } from '@/lib/audio-quality';
 import { configuredAppleWrapperUrls, tryAcquireWrapperLease, type WrapperLease } from '@/lib/apple-wrapper-registry';
 import { fetchWrapperJson, openWrapperProxy, type AppleWrapperEndpoint, type WrapperProxyHandle } from '@/lib/apple-wrapper-client';
 import { AccountCapacityError, accountCapacityPollMs } from '@/lib/account-scheduler';
 
-export type NativeResult = { file: string; size: number; format: string };
+export type NativeResult = { file: string; size: number; format: string; media?: AudioStreamInfo };
 
 const TIMEOUT_MS = 600000; // 10 min — slow downloads and transient network recovery
 const AMDL_MAX_MEMORY_LIMIT_MB = Math.max(1, Number(process.env.AMDL_MAX_MEMORY_LIMIT_MB ?? 1) || 1);
@@ -688,7 +689,7 @@ async function markAppleRenditionBad(adamId: string, quality: string): Promise<v
 export async function downloadAppleNative(
     adamId: string,
     quality: 'alac-hi' | 'alac' | 'aac',
-    tokens: { appleMediaToken?: string; appleWrapper?: string; isrc?: string; title?: string; artist?: string; signal?: AbortSignal; onProgress?: (bytes: number) => void }
+    tokens: { appleMediaToken?: string; appleWrapper?: string; isrc?: string; title?: string; artist?: string; signal?: AbortSignal; onProgress?: (bytes: number) => void; jobId?: string }
 ): Promise<NativeResult> {
     const mediaToken = tokens.appleMediaToken || pickToken('apple') || process.env.APPLE_MEDIA_USER_TOKEN;
     if (!mediaToken) throw new Error('Apple Music requires a media-user-token — configure one in the admin panel');
@@ -707,7 +708,7 @@ export async function downloadAppleNative(
         .filter((u) => /^https?:\/\//.test(u));
     const wrapperList = allowUserWrapper && userWrapperUrls.length ? userWrapperUrls : staticWrapperUrls;
     type Wrapper = AppleWrapperEndpoint & { url: string; regions: string[]; source?: string };
-    const staticMaxConcurrency = Math.max(1, Math.min(8, Number(process.env.APPLE_WRAPPER_MAX_CONCURRENCY ?? 3) || 1));
+    const staticMaxConcurrency = Math.max(1, Math.min(8, Number(process.env.APPLE_WRAPPER_MAX_CONCURRENCY ?? 1) || 1));
 
     // Probe all wrappers in parallel — sequential /status checks put N×20s on
     // the critical path when a wrapper is down.
@@ -927,7 +928,7 @@ export async function downloadAppleNative(
     let activeWrapper: Wrapper | null = null;
     let waitMs = 0;
     let leaseError: any = null;
-    const leaseHolder = `wrapper:${(tokens as any).jobId ?? 'direct'}:${crypto.randomBytes(6).toString('hex')}`;
+    const leaseHolder = `wrapper:${tokens.jobId ?? 'direct'}:${crypto.randomBytes(6).toString('hex')}`;
     for (const candidate of leaseCandidates) {
         try {
             const acquired = await tryAcquireWrapperLease({
@@ -1052,22 +1053,15 @@ export async function downloadAppleNative(
     const requestedLadder: Array<'alac-hi' | 'alac' | 'aac'> =
         quality === 'aac' ? ['aac'] : quality === 'alac' ? ['alac', 'aac'] : ['alac-hi', 'alac', 'aac'];
 
-    // Metadata-aware ladder: amp-api's audioTraits can prove that a recording
-    // has no lossless rendition, or that it is standard-lossless rather than
-    // hi-res. That avoids needless amdl runs. It cannot prove bitstream health,
-    // so a lossless advertisement still requires decode validation.
+    // audioTraits are useful diagnostics, but they are catalog metadata - not
+    // proof. Apple editions can carry stale/incomplete traits, so an absent
+    // lossless/hi-res trait must never lower the ceiling. The ladder still
+    // probes best-first, while fast stream probing + full decode validation
+    // decide what is actually true of the produced artifact.
     const traits = quality === 'aac' ? null : await appleAudioTraits(useId, useStorefront, mediaToken);
-    let qualityLadder = requestedLadder;
-    if (traits) {
-        const hasHiRes = traits.has('hi-res-lossless');
-        const hasLossless = hasHiRes || traits.has('lossless');
-        if (!hasLossless) {
-            qualityLadder = ['aac'];
-            console.warn(`[apple] ${useId}: audioTraits advertise lossy-only; using AAC directly`);
-        } else if (!hasHiRes && qualityLadder.includes('alac-hi')) {
-            qualityLadder = qualityLadder.filter((q) => q !== 'alac-hi');
-            console.warn(`[apple] ${useId}: audioTraits advertise standard lossless only; skipping redundant hi-res probe`);
-        }
+    const qualityLadder = requestedLadder;
+    if (traits && !traits.has('hi-res-lossless') && qualityLadder.includes('alac-hi')) {
+        console.warn(`[apple] ${useId}: audioTraits omit hi-res; treating that as untrusted metadata and validating the maximum rendition instead of lowering the ceiling`);
     }
 
     type AmdlQuality = 'alac-hi' | 'alac' | 'aac';
@@ -1076,6 +1070,7 @@ export async function downloadAppleNative(
         error: string;
         corruptPersistent?: boolean;
         alacRate?: number;
+        media?: AudioStreamInfo;
     };
 
     const runQuality = async (
@@ -1134,6 +1129,20 @@ export async function downloadAppleNative(
             // and let the retry/quality ladder decide whether it was transient.
             const picked = code === 0 ? pickAudioFromOutput(o, q) : null;
             if (picked && isM4aMagic(picked.file) && picked.size > 10_000) {
+                // Fast objective identity first: amdl/config/Apple metadata bugs
+                // must not let an AAC encode pass through an ALAC tier. A null
+                // probe is inconclusive, not a rejection - decode validation below
+                // remains the deeper integrity gate.
+                const media = await probeAudioStreamInfo(picked.file, ffmpegBin(), { timeoutMs: 10_000 });
+                if (media?.codec && q !== 'aac' && media.codec !== 'alac') {
+                    qualityErr = `${q} returned ${appleQualityLabel(media)} instead of ALAC - refusing lossy audio in a lossless tier`;
+                    console.warn(`[apple] ${useId}: ${qualityErr}`);
+                    try {
+                        fs.unlinkSync(picked.file);
+                    } catch {}
+                    return { picked: null, error: qualityErr };
+                }
+
                 // amdl/alac-fix can still emit a structurally plausible MP4 whose
                 // ALAC packets are damaged (the Love Story incident: a full-length
                 // file that turned into thousands of decode errors mid-track).
@@ -1144,11 +1153,14 @@ export async function downloadAppleNative(
                 const scan = process.env.DECODE_VALIDATE === '0'
                     ? { verdict: 'inconclusive' as const }
                     : await scanFileDecode(picked.file, ffmpegBin(), { timeoutMs: Math.min(TIMEOUT_MS, 180_000) });
-                if (scan.verdict !== 'corrupt') return { picked, error: '' };
+                if (scan.verdict !== 'corrupt') {
+                    if (media?.codec) console.log(`[apple] ${useId}: accepted ${q} as ${appleQualityLabel(media)}`);
+                    return { picked, error: '', media: media ?? undefined };
+                }
 
                 qualityErr = `decode validation failed for ${q}: ${scan.detail ?? 'bitstream damage'}`;
                 console.warn(`[apple] amdl ${q} attempt ${attempt + 1} produced corrupt audio: ${sanitizeToolLog(qualityErr)}`);
-                const alacRate = q === 'alac-hi' && attempt === 1 ? await probeAlacSampleRate(picked.file) : 0;
+                const alacRate = q === 'alac-hi' && attempt === 1 ? (media?.sampleRate ?? await probeAlacSampleRate(picked.file)) : 0;
                 try {
                     fs.unlinkSync(picked.file);
                 } catch {}
@@ -1175,27 +1187,63 @@ export async function downloadAppleNative(
 
     type AacPrefetch = { promise: Promise<QualityResult>; ctl: AbortController };
     const aacPrefetchBox: { current: AacPrefetch | null } = { current: null };
+    let aacPrefetchStarting: Promise<void> | null = null;
     const startAacPrefetch = () => {
-        if (aacPrefetchBox.current || !qualityLadder.includes('aac') || tokens.signal?.aborted) return;
-        const ctl = new AbortController();
-        const propagate = () => ctl.abort((tokens.signal as any)?.reason);
-        tokens.signal?.addEventListener('abort', propagate, { once: true });
-        const promise = (async () => {
+        if (aacPrefetchStarting || aacPrefetchBox.current || !qualityLadder.includes('aac') || tokens.signal?.aborted) return;
+        const wrapper = activeWrapper;
+        if (!wrapper || (wrapper.maxConcurrency ?? 1) < 2) return;
+        // The speculative fallback consumes a real decryptor slot. Acquire a
+        // second atomic lease instead of oversubscribing the Apple account;
+        // when the fleet only has capacity 1, AAC simply waits for the normal
+        // serial ladder.
+        aacPrefetchStarting = (async () => {
+            let extraLease: WrapperLease | null = null;
             try {
-                return await runQuality('aac', ctl.signal);
-            } catch (e: any) {
-                return { picked: null, error: e?.message || 'AAC prefetch failed' };
+                const acquired = await tryAcquireWrapperLease({
+                    url: wrapper.url,
+                    holder: `${leaseHolder}:aac`,
+                    maxConcurrency: wrapper.maxConcurrency ?? 1
+                });
+                if (acquired.status !== 'acquired') return;
+                extraLease = acquired.lease;
+                if (aacPrefetchBox.current || found || tokens.signal?.aborted) return;
+                const ctl = new AbortController();
+                const leaseForRun = extraLease;
+                const propagate = () => ctl.abort((tokens.signal as any)?.reason);
+                tokens.signal?.addEventListener('abort', propagate, { once: true });
+                const promise = (async () => {
+                    try {
+                        return await runQuality('aac', ctl.signal);
+                    } catch (e: any) {
+                        return { picked: null, error: e?.message || 'AAC prefetch failed' };
+                    } finally {
+                        try {
+                            tokens.signal?.removeEventListener('abort', propagate);
+                        } catch {}
+                        void leaseForRun.release().catch(() => false);
+                    }
+                })();
+                if (found || tokens.signal?.aborted) {
+                    ctl.abort((tokens.signal as any)?.reason ?? new Error('AAC fallback no longer needed'));
+                    await promise;
+                    return;
+                }
+                aacPrefetchBox.current = { promise, ctl };
+                extraLease = null; // ownership moved into the prefetch promise
+                console.warn(`[apple] ${useId}: first ALAC corruption detected - warming AAC fallback using a spare decryptor slot`);
+            } catch {
+                // No prefetch is only a missed optimization; the serial ladder
+                // remains the correctness path.
             } finally {
-                try {
-                    tokens.signal?.removeEventListener('abort', propagate);
-                } catch {}
+                if (extraLease) void extraLease.release().catch(() => false);
             }
-        })();
-        aacPrefetchBox.current = { promise, ctl };
-        console.warn(`[apple] ${useId}: first ALAC corruption detected — warming AAC fallback in parallel`);
+        })().finally(() => {
+            aacPrefetchStarting = null;
+        });
     };
 
     let found: { file: string; size: number } | null = null;
+    let foundMedia: AudioStreamInfo | undefined;
     let lastErr = '';
     let skipStandardAlac = false;
     for (const q of qualityLadder) {
@@ -1226,6 +1274,7 @@ export async function downloadAppleNative(
         }
         if (result.picked) {
             found = result.picked;
+            foundMedia = result.media;
             break;
         }
     }
@@ -1233,6 +1282,7 @@ export async function downloadAppleNative(
     // Never leave a speculative child running while the shared work directory is
     // deleted. If ALAC won the race, the fallback is waste and is cancelled;
     // its partial output is then removed with the work dir.
+    if (aacPrefetchStarting) await aacPrefetchStarting;
     if (aacPrefetchBox.current) {
         aacPrefetchBox.current.ctl.abort(new Error('AAC fallback no longer needed'));
         await aacPrefetchBox.current.promise;
@@ -1250,7 +1300,7 @@ export async function downloadAppleNative(
     const dest = tmpOutPath('apple-native', 'm4a');
     fs.renameSync(found.file, dest);
     cleanupWork();
-    return { file: dest, size: fs.statSync(dest).size, format: 'm4a' };
+    return { file: dest, size: fs.statSync(dest).size, format: 'm4a', media: foundMedia };
 }
 
 // ------------------ Amazon Music (direct gateway download) ------------------
@@ -1308,7 +1358,9 @@ type AmazonStream = {
     segments?: { initialization_range?: string | null; media_range?: string | null }[];
 };
 
-// Pick the best stream for the requested quality — Max/Master want the top bandwidth entry
+// Pick the best stream for the requested quality. Labels are useful but not
+// sufficient: codec, bit depth, sample rate and bandwidth are objective fields
+// and break ties when Amazon's tier naming is incomplete or misleading.
 function pickAmazonStream(streams: AmazonStream[], requested: string): AmazonStream {
     if (!streams.length) throw new Error('no streams returned');
     const pref: Record<string, string[]> = {
@@ -1322,12 +1374,18 @@ function pickAmazonStream(streams: AmazonStream[], requested: string): AmazonStr
         'Atmos_EC-3': ['EC3'],
         'Atmos_AC-4': ['AC4']
     };
+    const codecScore = (s: AmazonStream) => (/flac/i.test(s.codecs ?? '') ? 40 : /alac/i.test(s.codecs ?? '') ? 35 : /aac|mp4a/i.test(s.codecs ?? '') ? 10 : /ec-?3|ac-?4/i.test(s.codecs ?? '') ? 5 : 0);
+    const objectiveScore = (s: AmazonStream) =>
+        codecScore(s) * 1_000_000_000 +
+        (Number(s.bit_depth ?? 0) || 0) * 10_000_000 +
+        (Number(s.audio_sampling_rate ?? 0) || 0) * 100 +
+        Math.min(9_999_999, Number(s.bandwidth ?? 0) || 0);
     const order = pref[requested] ?? ['HD', 'UHD', 'SD'];
     for (const tier of order) {
-        const match = streams.find((s) => (s.quality ?? '').startsWith(tier) || s.track_type === tier);
-        if (match) return match;
+        const matches = streams.filter((s) => (s.quality ?? '').startsWith(tier) || s.track_type === tier);
+        if (matches.length) return matches.reduce((a, b) => (objectiveScore(b) > objectiveScore(a) ? b : a));
     }
-    return streams.reduce((a, b) => ((b.bandwidth ?? 0) > (a.bandwidth ?? 0) ? b : a));
+    return streams.reduce((a, b) => (objectiveScore(b) > objectiveScore(a) ? b : a));
 }
 
 // Download the encrypted fMP4. CloudFront throttles single connections hard from
@@ -1461,7 +1519,7 @@ export async function resolveAmazonStreams(asin: string, quality: AmazonQuality,
 
     let gatewayErr: any = null;
     if (token) {
-        const ladder = [...new Set<AmazonQuality>([quality === 'Master' ? 'Max' : quality, 'Normal', 'Free', 'Low'])];
+        const ladder = [...new Set<AmazonQuality>([quality === 'Master' ? 'Max' : quality, 'High', 'Normal', 'Medium', 'Low', 'Free'])];
         let lastErr: any = null;
         let ineligibleSeen = false;
         for (const q of ladder) {
@@ -1487,7 +1545,7 @@ export async function resolveAmazonStreams(asin: string, quality: AmazonQuality,
         }
         if (!gatewayErr && ineligibleSeen) {
             gatewayErr = new Error(
-                `Amazon did not license any stream tier for this track (Max/Normal/Free all denied) — the linked account may need Amazon Music Unlimited, or this track may not be available on its current plan. ${lastErr?.message?.slice(0, 120) ?? ''}`
+                `Amazon did not license any stream tier for this track (all ladder tiers denied) — the linked account may need Amazon Music Unlimited, or this track may not be available on its current plan. ${lastErr?.message?.slice(0, 120) ?? ''}`
             );
         }
     } else {

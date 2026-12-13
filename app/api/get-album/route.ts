@@ -6,7 +6,7 @@ import { clientIp, memoryRateLimit } from '@/lib/rate-limit';
 import z from 'zod';
 
 const albumInfoParamsSchema = z.object({
-    album_id: z.string().min(1, 'ID is required')
+    album_id: z.string().trim().min(1, 'ID is required').max(160, 'ID is too long').refine((v) => !/[\u0000-\u001f\u007f/?#]/.test(v), 'ID contains invalid characters')
 });
 
 const cache = getCache('album', 48 * 1024 * 1024, 10 * 60 * 1000);

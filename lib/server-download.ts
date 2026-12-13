@@ -42,6 +42,7 @@ import { jobSet, queueEnabled } from './queue';
 import { amazonSegmentRanges } from './amazon-ranges';
 import { rmrfSafe } from './temp-cleanup';
 import { scanFileDecode as scanFileDecodeShared, type DecodeScanVerdict } from './audio-decode-validation';
+import { probeAudioStreamInfo, codecIsLossless, type AudioStreamInfo } from './audio-quality';
 import { noteAccountEvidence, SPOTIFY_VIRTUAL_ACCOUNT } from './account-evidence';
 
 export interface DownloadSpec {
@@ -269,6 +270,7 @@ export interface Upstream {
     decryptKey?: string; // CENC key (amazon) — decrypt happens in the output stage
     servedBy?: string; // actual platform (set by the fallback layer)
     isPreview?: boolean; // ~30s asset — last resort only
+    media?: AudioStreamInfo; // objectively probed native source stream when available
     cleanup?: () => void;
 }
 
@@ -834,7 +836,8 @@ async function rawProduce(source: string, trackId: string, spec: DownloadSpec, c
                         title: spec.title,
                         artist: spec.artist,
                         signal,
-                        onProgress
+                        onProgress,
+                        jobId: spec.jobId
                     })
                 );
                 break;
@@ -852,7 +855,7 @@ async function rawProduce(source: string, trackId: string, spec: DownloadSpec, c
         const st = fs.statSync(r.file);
         // Native Apple output is always ALAC/AAC in .m4a — never trust a
         // mislabeled extension from the tool (and never announce mp3).
-        return { file: r.file, format: 'm4a', contentLength: st.size };
+        return { file: r.file, format: 'm4a', contentLength: st.size, media: r.media };
     }
 
     if (source === 'amazon' || source === 'amazon-native') {
@@ -888,15 +891,19 @@ async function* singleGetGen(url: string): AsyncGenerator<Buffer> {
 // sessions interleave fragment round-trips on one vCPU and every session hits
 // amdl's internal response timeouts (observed as repeat mid-decrypt stalls at
 // the same positions under concurrent load, while solo downloads succeed).
-// Serialize native Apple resolutions within this worker process. Multi-worker
-// deployments should either run one apple-capable worker or place a faster
-// rootless wrapper near each worker — a distributed lock here would only
-// queue work the wrapper cannot parallelize anyway.
-let appleNativeChain: Promise<unknown> = Promise.resolve();
-function serializeAppleNative<T>(fn: () => Promise<T>): Promise<T> {
-    const run = appleNativeChain.then(fn);
-    appleNativeChain = run.catch(() => {});
-    return run;
+// Bound native Apple resolutions within this worker process. Cross-worker
+// correctness is enforced by atomic decryptor leases and queue lane capacity;
+// this local limit is memory/process protection only, so fleet-capable
+// decryptors are not forced down to one job per worker.
+const APPLE_NATIVE_LOCAL_CONCURRENCY = Math.max(1, Math.min(8, Number(process.env.APPLE_NATIVE_LOCAL_CONCURRENCY ?? 3) || 3));
+const appleNativeSlots = new Semaphore(APPLE_NATIVE_LOCAL_CONCURRENCY);
+async function serializeAppleNative<T>(fn: () => Promise<T>): Promise<T> {
+    const release = await appleNativeSlots.acquire();
+    try {
+        return await fn();
+    } finally {
+        release();
+    }
 }
 
 // ---------------- single-source produce ----------------
@@ -1386,6 +1393,46 @@ export async function validateProducedAudio(file: string, childRef?: { p?: any }
     }
 }
 
+// Verify the produced artifact itself against the requested output recipe.
+// Container extensions and provider metadata are not proof. Probe failures are
+// inconclusive and never fail a job; positive codec mismatches are fatal because
+// serving them would be an explicit quality/format lie.
+async function assertProducedOutputHonesty(file: string, spec: DownloadSpec, inputMedia?: AudioStreamInfo): Promise<void> {
+    if (process.env.AUDIO_OUTPUT_VALIDATE === '0') return;
+    const requested = String(spec.codec ?? 'SOURCE').toUpperCase();
+    if (requested === 'SOURCE') return;
+    const expected: Record<string, RegExp> = {
+        FLAC: /^flac$/,
+        WAV: /^pcm_/,
+        ALAC: /^alac$/,
+        MP3: /^mp3$/,
+        AAC: /^aac$/,
+        OGG: /^vorbis$/,
+        OPUS: /^opus$/
+    };
+    const rule = expected[requested];
+    if (!rule) return;
+    const media = await probeAudioStreamInfo(file, ffmpegBin(), { timeoutMs: 10_000 });
+    if (!media?.codec) {
+        console.warn(`[validate] output codec probe inconclusive for ${path.basename(file)} — accepting artifact unverified`);
+        return;
+    }
+    if (!rule.test(media.codec)) {
+        throw new Error(`produced artifact codec mismatch: requested ${requested} but output contains ${media.codec}`);
+    }
+    if (LOSSLESS_RECIPE.has(requested) && codecIsLossless(media.codec) === false) {
+        throw new Error(`produced artifact is lossy ${media.codec} inside a requested lossless ${requested} output`);
+    }
+    if (inputMedia?.sampleRate && media.sampleRate) {
+        if (LOSSLESS_RECIPE.has(requested) && media.sampleRate !== inputMedia.sampleRate) {
+            throw new Error(`lossless conversion changed sample rate ${inputMedia.sampleRate}Hz -> ${media.sampleRate}Hz; refusing quality-altering output`);
+        }
+        if (requested !== 'OPUS' && media.sampleRate > inputMedia.sampleRate) {
+            throw new Error(`output sample rate was raised ${inputMedia.sampleRate}Hz -> ${media.sampleRate}Hz; refusing upsampled audio`);
+        }
+    }
+}
+
 // Probe a file's real audio codec (container extensions alone cannot distinguish
 // AAC from ALAC inside m4a). Used only when an explicit lossless recipe needs
 // proof that it is not dressing lossy audio in a lossless container.
@@ -1696,6 +1743,7 @@ export async function stageToFile(spec: DownloadSpec, jobId: string | undefined,
             // Decode-gate BEFORE anything can publish/serve this file — once per
             // produced artifact, while the abort wiring still owns child procs.
             await validateProducedAudio(outFile, ffRef);
+            await assertProducedOutputHonesty(outFile, spec, up.media);
             disarmAbort();
             return { file: outFile, ext: outExt, size: st.size, dir, servedBy: up.servedBy, isPreview: up.isPreview };
         }
@@ -1782,6 +1830,7 @@ export async function stageToFile(spec: DownloadSpec, jobId: string | undefined,
             // provider/decryptor output byte-for-byte, exactly the shape the
             // Apple fragment-corruption incident shipped in.
             await validateProducedAudio(src, ffRef);
+            await assertProducedOutputHonesty(src, spec, up.media);
             disarmAbort();
             return { file: src, ext: outExt, size: fs.statSync(src).size, dir, servedBy: up.servedBy, isPreview: up.isPreview };
         }
@@ -1823,6 +1872,7 @@ export async function stageToFile(spec: DownloadSpec, jobId: string | undefined,
         }
         const st = fs.statSync(outFile);
         await validateProducedAudio(outFile, ffRef);
+        await assertProducedOutputHonesty(outFile, spec, up.media);
         disarmAbort();
         return { file: outFile, ext: outExt, size: st.size, dir, servedBy: up.servedBy, isPreview: up.isPreview };
     } catch (e) {

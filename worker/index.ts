@@ -27,6 +27,7 @@ import { hydrateTokenPoolFromRedis, hydrateSettingsFromRedis } from '../lib/toke
 import { liveDownloadsEnabled, validLiveToken } from '../lib/live-download';
 import { recordGlobalFromJob } from '../lib/recent-downloads-server';
 import { rmrfSafe } from '../lib/temp-cleanup';
+import { appleLaneInflightCap, genericLaneInflightCap } from '../lib/apple-capacity';
 import { contentDispositionAttachment } from '../lib/content-disposition';
 
 // NOTE: the bundle never imports lib/platforms/index (the module that sets
@@ -854,7 +855,14 @@ async function main() {
                 await sleep(150);
                 continue;
             }
-            const claim = await dequeueJob(QUEUES, WORKER_ID, LEASE_MS);
+            const capOverrides: Record<string, number> = {};
+            const [appleCap, genericCap] = await Promise.all([
+                QUEUES.includes(QUEUE_APPLE) ? appleLaneInflightCap().catch(() => null) : Promise.resolve(null),
+                QUEUES.includes(QUEUE_GENERIC) ? genericLaneInflightCap().catch(() => null) : Promise.resolve(null)
+            ]);
+            if (appleCap) capOverrides[QUEUE_APPLE] = appleCap;
+            if (genericCap) capOverrides[QUEUE_GENERIC] = genericCap;
+            const claim = await dequeueJob(QUEUES, WORKER_ID, LEASE_MS, capOverrides);
             errorStreak = 0;
             if (!claim) {
                 idle++;

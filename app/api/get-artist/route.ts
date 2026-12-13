@@ -8,8 +8,8 @@ import z from 'zod';
 const cache = getCache('artist', 32 * 1024 * 1024, 10 * 60 * 1000);
 
 const artistReleasesParamsSchema = z.object({
-    artist_id: z.string().min(1, 'ID is required'),
-    artist_name: z.string().optional()
+    artist_id: z.string().trim().min(1, 'ID is required').max(160, 'ID is too long').refine((v) => !/[\u0000-\u001f\u007f/?#]/.test(v), 'ID contains invalid characters'),
+    artist_name: z.string().trim().max(200, 'artist name is too long').optional()
 });
 
 export async function GET(request: NextRequest) {

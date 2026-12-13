@@ -6,7 +6,7 @@ import { clientIp, memoryRateLimit } from '@/lib/rate-limit';
 import z from 'zod';
 
 const searchParamsSchema = z.object({
-    q: z.string().min(1, 'Query is required'),
+    q: z.string().trim().min(1, 'Query is required').max(300, 'Query is too long').refine((v) => !/[\u0000-\u001f\u007f]/.test(v), 'Query contains control characters'),
     offset: z.preprocess(
         (a) => (a === undefined || a === null || a === '' ? 0 : parseInt(a as string)),
         z.number().max(1000, 'Offset must be less than 1000').min(0, 'Offset must be 0 or greater').default(0)

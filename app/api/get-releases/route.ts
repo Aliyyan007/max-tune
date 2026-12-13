@@ -13,12 +13,12 @@ const toInt = (fallback: number) => (a: unknown) => {
 };
 
 const releasesParamsSchema = z.object({
-    artist_id: z.string().min(1, 'ID is required'),
+    artist_id: z.string().trim().min(1, 'ID is required').max(160, 'ID is too long').refine((v) => !/[\u0000-\u001f\u007f/?#]/.test(v), 'ID contains invalid characters'),
     release_type: z.enum(['album', 'live', 'compilation', 'epSingle', 'download']).default('album'),
-    artist_name: z.string().optional(),
-    track_size: z.preprocess(toInt(1000), z.number().positive().default(1000)),
-    offset: z.preprocess(toInt(0), z.number().min(0).default(0)),
-    limit: z.preprocess(toInt(10), z.number().positive().default(10))
+    artist_name: z.string().trim().max(200, 'artist name is too long').optional(),
+    track_size: z.preprocess(toInt(1000), z.number().positive().max(1000).default(1000)),
+    offset: z.preprocess(toInt(0), z.number().min(0).max(10000).default(0)),
+    limit: z.preprocess(toInt(10), z.number().positive().max(100).default(10))
 });
 
 export async function GET(request: NextRequest) {

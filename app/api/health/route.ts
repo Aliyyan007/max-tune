@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { queueEnabled, queueDepths, upstashPoolStatus } from '@/lib/queue';
 import { cacheEnabled } from '@/lib/download-cache';
+import { appleLaneInflightCap, genericLaneInflightCap } from '@/lib/apple-capacity';
 
 export const runtime = 'nodejs';
 
@@ -22,6 +23,10 @@ export async function GET() {
         } else {
             depths = depthSnapshot.depths;
         }
+    }
+    if (queueEnabled() && Object.keys(depths).length) {
+        const [appleCap, genericCap] = await Promise.all([appleLaneInflightCap().catch(() => 0), genericLaneInflightCap().catch(() => 0)]);
+        if (appleCap || genericCap) depths = { ...depths, capacity: (appleCap || 0) + (genericCap || 0) };
     }
     return NextResponse.json(
         {

@@ -76,17 +76,18 @@ export const QUEUE_APPLE = 'q:dl:apple';
 export const INFLIGHT = 'q:dl:inflight';
 export const DELAYED = 'q:dl:delayed';
 export const LEASE_MS = Number(process.env.JOB_LEASE_MS ?? 120_000);
-// Global production concurrency across EVERY worker process. Per-worker
-// concurrency alone is not a correctness boundary on horizontally scaled
-// deployments; the Redis claim script below enforces this value atomically.
+// Static cold-start production concurrency fallback across EVERY worker process.
+// Workers normally pass measured lane capacities discovered from live worker
+// and decryptor registries; the Redis claim script enforces the supplied caps
+// atomically regardless of which process calculated them.
 export const GLOBAL_MAX_INFLIGHT = Math.max(1, Number(process.env.GLOBAL_MAX_INFLIGHT ?? 3) || 3);
 
 // Per-capability inflight caps. A single global number is the correct default
 // for one worker, but horizontally scaled fleets need independent lanes:
 // apple jobs serialize per wrapper/account, so without a separate cap a burst
 // of apple jobs could occupy every global slot and starve generic platforms.
-// Both default to the global cap — behavior is unchanged unless the operator
-// configures the fleet-specific variables.
+// Both default to the static global fallback when registries are cold or the
+// operator explicitly configures fleet-specific variables.
 export function inflightCapFor(queue: string): number {
     const fallback = GLOBAL_MAX_INFLIGHT;
     const raw = queue === QUEUE_APPLE ? process.env.GLOBAL_MAX_INFLIGHT_APPLE : process.env.GLOBAL_MAX_INFLIGHT_GENERIC;
@@ -622,13 +623,17 @@ export async function recoverDelayedJobs(limit = 50): Promise<number> {
 // the decrypted payload plus claim metadata.
 export type JobClaim = { id: string; payload: any; kind: string; attempt: number; queue: string; token: string };
 
-export async function dequeueJob(queues: string[], workerId: string, leaseMs = LEASE_MS): Promise<JobClaim | null> {
+export async function dequeueJob(queues: string[], workerId: string, leaseMs = LEASE_MS, capOverrides: Record<string, number> = {}): Promise<JobClaim | null> {
     if (!queueEnabled() || !queues.length) return null;
     const maxAttempts = Math.max(1, Number(process.env.JOB_MAX_ATTEMPTS ?? 5) || 5);
     // A skipped/missing id can sit ahead of valid work after a previous crash —
     // keep popping until the queues are empty or a real claim is made.
     for (let spins = 0; spins < 20; spins++) {
-        const res = await evalScript(CLAIM_LUA, [...queues, INFLIGHT, DELAYED], [workerId, Date.now(), leaseMs, ...queues.map((q) => inflightCapFor(q)), maxAttempts]);
+        const caps = queues.map((q) => {
+            const override = Number(capOverrides[q] ?? 0);
+            return Number.isFinite(override) && override > 0 ? Math.max(1, Math.floor(override)) : inflightCapFor(q);
+        });
+        const res = await evalScript(CLAIM_LUA, [...queues, INFLIGHT, DELAYED], [workerId, Date.now(), leaseMs, ...caps, maxAttempts]);
         if (!res) break;
         const [id, status, token] = res as [string, string, string?];
         if (status !== 'claimed') continue;
@@ -916,17 +921,22 @@ export async function queueDepths(): Promise<Record<string, number>> {
 }
 
 let capacityCache: { at: number; value: { active: number; waiting: number; capacity: number; highPressure: boolean } } | null = null;
+let capacityCacheKey = '';
 const QUEUE_CAPACITY_CACHE_MS = Math.max(750, Number(process.env.QUEUE_CAPACITY_CACHE_MS ?? 5000) || 5000);
-export async function queueCapacitySnapshot(): Promise<{ active: number; waiting: number; capacity: number; highPressure: boolean }> {
+export async function queueCapacitySnapshot(opts: { appleCap?: number; genericCap?: number } = {}): Promise<{ active: number; waiting: number; capacity: number; highPressure: boolean }> {
     // Status polling is frequent; fleet pressure metadata does not need
     // sub-second freshness, especially when every refresh costs three requests.
-    if (capacityCache && Date.now() - capacityCache.at < QUEUE_CAPACITY_CACHE_MS) return capacityCache.value;
+    const cacheKey = `${opts.genericCap ?? ""}:${opts.appleCap ?? ""}`;
+    if (capacityCache && capacityCacheKey === cacheKey && Date.now() - capacityCache.at < QUEUE_CAPACITY_CACHE_MS) return capacityCache.value;
     const d = await queueDepths();
     const active = Number(d.inflight ?? 0);
     const waiting = Number(d.generic ?? 0) + Number(d.apple ?? 0);
-    const cap = totalInflightCapacity();
+    const genericCap = Number.isFinite(opts.genericCap ?? NaN) && Number(opts.genericCap) > 0 ? Math.floor(Number(opts.genericCap)) : inflightCapFor(QUEUE_GENERIC);
+    const appleCap = Number.isFinite(opts.appleCap ?? NaN) && Number(opts.appleCap) > 0 ? Math.floor(Number(opts.appleCap)) : inflightCapFor(QUEUE_APPLE);
+    const cap = genericCap + appleCap;
     const value = { active, waiting, capacity: cap, highPressure: active >= cap };
     capacityCache = { at: Date.now(), value };
+    capacityCacheKey = cacheKey;
     return value;
 }
 

@@ -5,7 +5,8 @@ import path from 'path';
 import crypto from 'crypto';
 import { apiError } from '@/lib/platforms';
 import { createJob, claimJob, streamTaggedTrack, setProgress, stagedFileFor, registerStaged, artifactFilename } from '@/lib/server-download';
-import { queueEnabled, enqueueJob, jobGet, jobSet, jobExpire, publicJobView, cmd, queuePosition, queueCapacitySnapshot } from '@/lib/queue';
+import { queueEnabled, enqueueJob, jobGet, jobSet, jobExpire, publicJobView, cmd, queuePosition } from '@/lib/queue';
+import { queueCapacitySnapshotLive } from '@/lib/apple-capacity';
 import { cacheEnabled, cacheGet, presignGet, cacheKeyFor, legacyCacheKeyFor, cacheForget } from '@/lib/download-cache';
 import { parseDownloadSpec } from '@/lib/download-spec';
 import { rateLimit, clientIp } from '@/lib/rate-limit';
@@ -154,7 +155,7 @@ export async function POST(request: NextRequest) {
             void notifyWorkersWake().catch(() => {});
             const created = await jobGet(job).catch(() => null);
             const qp = created?.stage === 'queued' ? await queuePosition(job, String(created.queue ?? '')).catch(() => undefined) : undefined;
-            const capacity = await queueCapacitySnapshot().catch(() => null);
+            const capacity = await queueCapacitySnapshotLive().catch(() => null);
             return NextResponse.json({
                 success: true,
                 data: {
