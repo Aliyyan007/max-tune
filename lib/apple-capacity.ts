@@ -4,6 +4,7 @@
 // leases remain the correctness boundary — this value only determines how many
 // Apple jobs the queue admits concurrently, avoiding useless claim/defer churn.
 import { configuredAppleWrapperUrls, listRegisteredWrappers } from './apple-wrapper-registry';
+import { fetchWrapperJson } from './apple-wrapper-client';
 import { getSetting } from './token-pool';
 import { cmd, queueCapacitySnapshot } from './queue';
 
@@ -77,9 +78,25 @@ export async function appleLaneInflightCap(): Promise<number> {
     for (const wrapper of registered) capacity += Math.max(1, Math.min(8, Number(wrapper.maxConcurrency ?? 1) || 1));
 
     const staticMax = Math.max(1, Math.min(8, Number(process.env.APPLE_WRAPPER_MAX_CONCURRENCY ?? 1) || 1));
-    for (const url of configuredAppleWrapperUrls(getSetting('appleWrapperUrl'))) {
-        if (!registeredUrls.has(url)) capacity += staticMax;
-    }
+    const staticUrls = configuredAppleWrapperUrls(getSetting('appleWrapperUrl')).filter((url) => !registeredUrls.has(url));
+    // Configured does not mean usable: operators often share one env file
+    // between development and production, leaving a loopback wrapper in the
+    // deployed configuration even though no decryptor runs inside the worker
+    // container. Probe static endpoints in parallel before counting them.
+    // Registered decryptors above are already self-describing fleet members;
+    // this reachability gate only applies to the compatibility static path.
+    const reachableStatic = await Promise.all(
+        staticUrls.map(async (url) => {
+            try {
+                const probeTimeout = Math.max(750, Number(process.env.APPLE_CAPACITY_PROBE_TIMEOUT_MS ?? 2500) || 2500);
+                const probe = await fetchWrapperJson({ url }, '/status', probeTimeout);
+                return probe.status > 0 && probe.status < 400 ? url : null;
+            } catch {
+                return null;
+            }
+        })
+    );
+    for (const url of reachableStatic) if (url) capacity += staticMax;
 
     // Keep a floor of one. A temporarily unregistered/cold decryptor must not
     // deadlock the lane; the per-wrapper atomic lease will defer work honestly

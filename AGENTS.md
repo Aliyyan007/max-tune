@@ -476,7 +476,9 @@ development (only while it is on).
   measured lane caps. Generic capacity auto-sums fresh registered workers'
   `WORKER_CONCURRENCY` unless `GLOBAL_MAX_INFLIGHT_GENERIC` is explicitly set;
   apple capacity is the lower of worker Apple slots and registered/static decryptor
-  capacity unless `GLOBAL_MAX_INFLIGHT_APPLE` is explicitly set. Atomic wrapper
+  capacity unless `GLOBAL_MAX_INFLIGHT_APPLE` is explicitly set. Static wrapper
+  endpoints are `/status`-probed before being counted, so dead loopback entries
+  left over from a development env do not inflate the production lane. Atomic wrapper
   leases remain the correctness boundary; `GLOBAL_MAX_INFLIGHT` is only the
   cold-start/static fallback. One weak GCP decryptor therefore means one Apple
   decryption, while two 3-slot workers can run up to six generic jobs.

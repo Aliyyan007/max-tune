@@ -718,6 +718,7 @@ export async function downloadAppleNative(
                 const endpoint: Wrapper = { url: u, regions: [], maxConcurrency: staticMaxConcurrency, source: 'static' };
                 try {
                     const probe = await fetchWrapperJson(endpoint, '/status', 20000);
+                    if (probe.status >= 400) return null;
                     const regions = (probe.json?.data?.regions ?? []).map((x: string) => String(x).toLowerCase());
                     return { ...endpoint, regions } as Wrapper;
                 } catch {
