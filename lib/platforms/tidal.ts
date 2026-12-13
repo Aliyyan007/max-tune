@@ -588,7 +588,8 @@ export async function resolveTidalTrack(trackId: string, quality: QualityId, ctx
                 await invalidateRetiredTidalSession(ctx);
                 throw new DownloadError(
                     'auth',
-                    'Tidal retired the API client that minted the stored playback session. Reconnect once through Admin → Connect Tidal, then retry the download'
+                    'Tidal retired the API client that minted the stored playback session. Reconnect once through Admin → Connect Tidal, then retry the download',
+                    { noPreviewFallback: true }
                 );
             }
             // 404 + subStatus 2001 = track not licensed in the account's region —

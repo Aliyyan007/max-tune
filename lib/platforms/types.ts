@@ -33,9 +33,11 @@ export type DownloadErrorKind = 'region' | 'entitlement' | 'auth' | 'unavailable
 
 export class DownloadError extends Error {
     kind: DownloadErrorKind;
-    constructor(kind: DownloadErrorKind, msg: string) {
+    noPreviewFallback: boolean;
+    constructor(kind: DownloadErrorKind, msg: string, opts: { noPreviewFallback?: boolean } = {}) {
         super(msg);
         this.kind = kind;
+        this.noPreviewFallback = !!opts.noPreviewFallback;
         this.name = 'DownloadError';
     }
 }

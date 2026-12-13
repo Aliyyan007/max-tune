@@ -629,6 +629,11 @@ function isPreviewFallbackCause(e: any): boolean {
     // retry would have produced the full track. Region exhaustion is a
     // licensing answer, not a tier downgrade. Cancellation always stops work.
     if (/cancelled/i.test(`${e?.kind ?? ''} ${e?.message ?? ''}`)) return false;
+    // Some auth failures are operator-actionable misconfiguration rather than
+    // a legitimate account-tier limitation (notably a Tidal session minted by
+    // a retired client). Hiding those behind a 30s preview would suppress the
+    // exact reconnection action the user must take.
+    if (e?.noPreviewFallback) return false;
     const kind = classifyDlError(e);
     return kind === 'entitlement' || kind === 'auth';
 }

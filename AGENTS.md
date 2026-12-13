@@ -313,7 +313,9 @@ development (only while it is on).
   device client: playback sessions minted through it fail with HTTP 404
   subStatus 4022 even while `/sessions` still succeeds. After a client update,
   the user must reconnect once; refreshing cannot migrate a refresh token
-  across OAuth clients. Some high tiers may answer `application/vnd.tidal.emu`
+  across OAuth clients. This operator-actionable auth failure deliberately
+  bypasses preview fallback so the reconnect instruction is not hidden behind
+  a 30-second artifact. Some high tiers may answer `application/vnd.tidal.emu`
   with a license token — treat that as a deterministic DRM boundary and descend
   only to lower authorized unprotected tiers. **Amazon** free-tier tokens surface
   the platform's own eligibility/entitlement error — honest failure, not a bug.
