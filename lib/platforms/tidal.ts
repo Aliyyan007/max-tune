@@ -500,6 +500,29 @@ function isRetiredTidalClientError(e: any): boolean {
     return Number(e?.response?.status ?? 0) === 404 && Number(data.subStatus ?? data.sub_status ?? 0) === 4022;
 }
 
+async function invalidateRetiredTidalSession(ctx: RequestContext): Promise<void> {
+    const token = ctx.tokens.tidalToken;
+    if (!token) return;
+    // /sessions can still accept a token after Tidal retires the client that
+    // minted it, but playback can never use it. Do not leave that credential
+    // in the hourly positive cache or round-robin pool after the first 4022 —
+    // otherwise every other download keeps selecting the same dead session
+    // even after the operator connects a replacement.
+    badTokens.add(token);
+    sessionCache.delete(token);
+    reportToken('tidal', token, false, 'invalid playback session: minted by a retired Tidal API client');
+    try {
+        admin.toggle('tidal', token, true);
+    } catch {}
+    try {
+        const q = await import('../queue');
+        if ((await q.kvGet('setting:tidalAccessToken')) === token) {
+            await q.kvDel('setting:tidalAccessToken');
+            await q.kvDel('setting:tidalAccessTokenExpiresAt');
+        }
+    } catch {}
+}
+
 export async function resolveTidalTrack(trackId: string, quality: QualityId, ctx: RequestContext) {
     const { countryCode } = await getTidalSession(ctx);
     const wanted = quality === '27' ? ['HI_RES_LOSSLESS', 'LOSSLESS', 'HIGH', 'LOW'] : quality === '7' ? ['LOSSLESS', 'HIGH', 'LOW'] : ['HIGH', 'LOW'];
@@ -562,8 +585,9 @@ export async function resolveTidalTrack(trackId: string, quality: QualityId, ctx
             // minted by a retired API client. Retrying lower qualities cannot
             // help, and this must not be mislabeled as a region lock.
             if (isRetiredTidalClientError(e)) {
+                await invalidateRetiredTidalSession(ctx);
                 throw new DownloadError(
-                    'unavailable',
+                    'auth',
                     'Tidal retired the API client that minted the stored playback session. Reconnect once through Admin → Connect Tidal, then retry the download'
                 );
             }
