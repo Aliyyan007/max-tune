@@ -2,6 +2,8 @@
 
 import * as React from 'react';
 import { useTheme } from 'next-themes';
+import { themeGroups as themes } from '@/lib/theme-options';
+import { markUserThemeChoice } from './theme-provider';
 
 import { Button } from '@/components/ui/button';
 import {
@@ -23,76 +25,20 @@ export const getHex = (themeValue: string, resolvedTheme: string | undefined): s
     return themes.flatMap((group) => group.themes).find((theme) => theme.value.toLowerCase() === themeValue.toLowerCase())?.hex || '#FFFFFFF';
 };
 
-export const themes = [
-    {
-        group: 'Base',
-        themes: [
-            {
-                value: 'light',
-                label: 'Light',
-                hex: '#000000'
-            },
-            {
-                value: 'dark',
-                label: 'Dark',
-                hex: '#FFFFFF'
-            },
-            {
-                value: 'system',
-                label: 'System',
-                hex: 'auto'
-            }
-        ]
-    },
-    {
-        group: 'Colored',
-        themes: [
-            {
-                value: 'purple',
-                label: 'Purple',
-                hex: '#8b5cf6'
-            },
-            {
-                value: 'pink',
-                label: 'Pink',
-                hex: '#ec4899'
-            },
-            {
-                value: 'blue',
-                label: 'Blue',
-                hex: '#3b82f6'
-            },
-            {
-                value: 'green',
-                label: 'Green',
-                hex: '#16a34a'
-            },
-            {
-                value: 'red',
-                label: 'Red',
-                hex: '#f43f5e'
-            },
-            {
-                value: 'orange',
-                label: 'Orange',
-                hex: '#f97316'
-            },
-            {
-                value: 'yellow',
-                label: 'Yellow',
-                hex: '#fbbf24'
-            }
-        ]
-    }
-];
+export { themes };
 
 export function ModeToggle() {
     const { setTheme, theme } = useTheme();
     const [position, setPosition] = useState<string>(theme!);
 
+    const chooseTheme = (value: string) => {
+        markUserThemeChoice();
+        setPosition(value);
+        setTheme(value);
+    };
+
     useEffect(() => {
-        document.documentElement.classList.remove(...Array.from(document.documentElement.classList));
-        document.documentElement.classList.add(theme!);
+        if (theme) setPosition(theme);
     }, [theme]);
 
     return (
@@ -106,10 +52,7 @@ export function ModeToggle() {
             <DropdownMenuContent align='start'>
                 <DropdownMenuRadioGroup
                     value={position}
-                    onValueChange={(position: string) => {
-                        setPosition(position);
-                        setTheme(position);
-                    }}
+                    onValueChange={chooseTheme}
                 >
                     {themes.map((theme) => (
                         <DropdownMenuRadioGroup key={theme.group} value={position}>
@@ -119,10 +62,7 @@ export function ModeToggle() {
                                     key={theme.value}
                                     value={theme.value}
                                     className='capitalize'
-                                    onClick={() => {
-                                        setPosition(theme.value);
-                                        setTheme(theme.value);
-                                    }}
+                                    onClick={() => chooseTheme(theme.value)}
                                 >
                                     {theme.label}
                                 </DropdownMenuRadioItem>

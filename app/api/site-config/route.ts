@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { getSettingShared } from '@/lib/token-pool';
+import { DEFAULT_THEME, normalizeThemeValue } from '@/lib/theme-options';
 
 export const runtime = 'nodejs';
 
@@ -11,6 +12,7 @@ export async function GET() {
             success: true,
             data: {
                 siteNote: (await getSettingShared('siteNote')) ?? '',
+                defaultTheme: normalizeThemeValue(await getSettingShared('defaultTheme')) ?? DEFAULT_THEME,
                 patreonUrl: 'https://www.patreon.com/cw/Aliyyan/membership',
                 githubUrl: 'https://github.com/Aliyyan007/max-tune',
                 discordUrl: 'https://discord.com/invite/PJrjmmhHBe'

@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { admin } from '@/lib/token-pool';
+import { admin, getSettingShared } from '@/lib/token-pool';
+import { DEFAULT_THEME, normalizeThemeValue } from '@/lib/theme-options';
 import { jobStats } from '@/lib/server-download';
 import { apiError } from '@/lib/platforms';
 import { clientIp, rateLimit, rateLimitReset } from '@/lib/rate-limit';
@@ -75,8 +76,22 @@ export async function POST(request: NextRequest) {
                     queue.jobCounters().catch(() => ({})),
                     listUserReports(80).catch(() => [])
                 ]);
+                const baseStats = admin.stats(jobStats());
+                const [sharedAppleWrapperUrl, sharedSiteNote, sharedDefaultTheme] = await Promise.all([
+                    getSettingShared('appleWrapperUrl').catch(() => undefined),
+                    getSettingShared('siteNote').catch(() => undefined),
+                    getSettingShared('defaultTheme').catch(() => undefined)
+                ]);
                 data = {
-                    stats: admin.stats(jobStats()),
+                    stats: {
+                        ...baseStats,
+                        settings: {
+                            ...baseStats.settings,
+                            appleWrapperUrl: sharedAppleWrapperUrl ?? baseStats.settings.appleWrapperUrl,
+                            siteNote: sharedSiteNote ?? baseStats.settings.siteNote,
+                            defaultTheme: normalizeThemeValue(sharedDefaultTheme) ?? DEFAULT_THEME
+                        }
+                    },
                     tokens: admin.list(),
                     reports,
                     reportCounts: {

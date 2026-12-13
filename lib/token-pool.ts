@@ -3,6 +3,7 @@
 // survives restarts locally; on hosts, env vars act as the immutable fallback.
 import fs from 'fs';
 import path from 'path';
+import { DEFAULT_THEME, normalizeThemeValue } from './theme-options';
 
 export interface PoolEntry {
     token: string; // full value — never leaves the server
@@ -139,12 +140,17 @@ export function getSetting(key: string): string | undefined {
 }
 
 /** Keys admin is allowed to set remotely. */
-export const SETTABLE_KEYS = new Set(['appleWrapperUrl', 'tidalRefreshToken', 'siteNote']);
+export const SETTABLE_KEYS = new Set(['appleWrapperUrl', 'tidalRefreshToken', 'siteNote', 'defaultTheme']);
 
 export function setSetting(key: string, value: string) {
     if (!SETTABLE_KEYS.has(key)) throw new Error(`unknown setting ${key}`);
     loadSettings();
-    const v = value.trim();
+    let v = value.trim();
+    if (key === 'defaultTheme' && v) {
+        const normalized = normalizeThemeValue(v);
+        if (!normalized) throw new Error('defaultTheme must be one of the supported theme values');
+        v = normalized;
+    }
     if (v) settingsStore.values[key] = v;
     else delete settingsStore.values[key];
     try {
@@ -382,7 +388,8 @@ export const admin = {
             poolStats,
             settings: {
                 appleWrapperUrl: getSetting('appleWrapperUrl') ?? null,
-                siteNote: getSetting('siteNote') ?? null
+                siteNote: getSetting('siteNote') ?? null,
+                defaultTheme: normalizeThemeValue(getSetting('defaultTheme')) ?? DEFAULT_THEME
             }
         };
     },

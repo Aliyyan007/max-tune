@@ -16,6 +16,7 @@ import { StatusBarProvider } from '@/lib/status-bar/context';
 import { ThemeProvider } from '@/components/theme-provider';
 import { Toaster } from '@/components/ui/toaster';
 import { CountryProvider } from '@/lib/country-provider';
+import { themeClassValues } from '@/lib/theme-options';
 import './globals.css';
 
 const inter = Inter({
@@ -70,7 +71,7 @@ export default function RootLayout({ children }: Readonly<{ children: React.Reac
                     <PlatformProvider>
                         <StatusBarProvider>
                             <SettingsProvider>
-                                <ThemeProvider attribute='class' defaultTheme='dark' enableSystem>
+                                <ThemeProvider attribute='class' defaultTheme='dark' enableSystem themes={themeClassValues}>
                                     <ParticlesLoader className='z-[-1] h-full w-full fixed' />
                                     <div className='fixed justify-between items-start flex w-full max-w-screen p-4 z-[10]'>
                                         <div className='flex flex-col gap-2'>

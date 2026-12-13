@@ -8,6 +8,7 @@ import { Separator } from './ui/separator';
 import { cn } from '@/lib/utils';
 import { ActivityIcon, CheckCheckIcon, CheckCircle2Icon, InboxIcon, KeyRoundIcon, PlusIcon, RefreshCwIcon, RotateCcwIcon, ShieldIcon, Trash2Icon, XCircleIcon } from 'lucide-react';
 import type { UserReport } from '@/lib/reports';
+import { DEFAULT_THEME, normalizeThemeValue, themeGroups } from '@/lib/theme-options';
 
 type TokenRow = {
     token: string;
@@ -482,6 +483,17 @@ const AdminPanel = () => {
                         </div>
                         <Separator />
                         <div className='space-y-2'>
+                            <p className='font-medium text-sm'>Default website theme</p>
+                            <DefaultThemeSetting
+                                current={stats?.settings?.defaultTheme}
+                                onSave={(v) => mutate(() => adminCall(authed!, 'set-setting', { key: 'defaultTheme', value: v }))}
+                            />
+                            <p className='text-[10px] text-muted-foreground'>
+                                Used for visitors who have not picked a theme themselves. Visitors can still override it anytime from Settings.
+                            </p>
+                        </div>
+                        <Separator />
+                        <div className='space-y-2'>
                             <p className='font-medium text-sm'>Front-page developer note</p>
                             <SiteNoteSetting
                                 current={stats?.settings?.siteNote}
@@ -588,6 +600,35 @@ const TidalConnect = ({ password }: { password: string }) => {
                 </div>
             )}
             {message && <p className={cn('text-xs', state === 'error' ? 'text-destructive' : 'text-green-500')}>{message}</p>}
+        </div>
+    );
+};
+
+const DefaultThemeSetting = ({ current, onSave }: { current?: string | null; onSave: (v: string) => void }) => {
+    const normalize = (value?: string | null) => normalizeThemeValue(value) ?? DEFAULT_THEME;
+    const [val, setVal] = useState(normalize(current));
+    useEffect(() => setVal(normalize(current)), [current]);
+    return (
+        <div className='flex gap-2'>
+            <select
+                value={val}
+                onChange={(e) => setVal(normalizeThemeValue(e.target.value) ?? DEFAULT_THEME)}
+                disabled={current === undefined}
+                className='flex h-9 w-full rounded-md border border-input bg-transparent px-3 py-1 text-xs shadow-sm focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring'
+            >
+                {themeGroups.map((group) => (
+                    <optgroup key={group.group} label={group.group}>
+                        {group.themes.map((theme) => (
+                            <option key={theme.value} value={theme.value}>
+                                {theme.label}
+                            </option>
+                        ))}
+                    </optgroup>
+                ))}
+            </select>
+            <Button type='button' size='sm' variant='outline' disabled={current === undefined} onClick={() => onSave(val)}>
+                Save
+            </Button>
         </div>
     );
 };
