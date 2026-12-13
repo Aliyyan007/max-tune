@@ -309,7 +309,13 @@ development (only while it is on).
   device-link client (`invalid_client` is diagnostic, not a transient outage).
   Use Admin → Connect Tidal so the access and refresh tokens are issued to the
   same client; the device flow requests `r_usr w_usr w_sub`, and refresh grants
-  inherit scope rather than re-sending it. **Amazon** free-tier tokens surface
+  inherit scope rather than re-sending it. Tidal retired the old Android TV
+  device client: playback sessions minted through it fail with HTTP 404
+  subStatus 4022 even while `/sessions` still succeeds. After a client update,
+  the user must reconnect once; refreshing cannot migrate a refresh token
+  across OAuth clients. Some high tiers may answer `application/vnd.tidal.emu`
+  with a license token — treat that as a deterministic DRM boundary and descend
+  only to lower authorized unprotected tiers. **Amazon** free-tier tokens surface
   the platform's own eligibility/entitlement error — honest failure, not a bug.
 
 ## Normalization pitfalls (hard-won)

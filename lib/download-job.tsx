@@ -64,6 +64,18 @@ const fmtETA = (seconds: number) => {
     return `${Math.floor(seconds / 60)}m ${Math.ceil(seconds % 60)}s left`;
 };
 const activeTrackDownloads = new Set<string>();
+const artifactBaseName = (name: string | undefined, fallback = 'download') => {
+    const clean = String(name ?? '').trim();
+    return (clean || fallback).slice(0, 240);
+};
+const presentString = (value: unknown): string | undefined => {
+    const clean = String(value ?? '').trim();
+    return clean || undefined;
+};
+const positiveNumber = (value: unknown): number | undefined => {
+    const n = Number(value);
+    return Number.isFinite(n) && n > 0 ? Math.floor(n) : undefined;
+};
 
 // Account-tier evidence changes slowly (the server itself caches expensive
 // probes for an hour). Keep a short browser-side snapshot too — otherwise every
@@ -592,20 +604,23 @@ export const createDownloadJob = async (
                         source,
                         id: String(track.id),
                         quality: MAX_QUALITY,
-                        title: formatTitle(track),
-                        artist: formatArtists(track),
-                        album: formatTitle(album ?? track),
-                        trackNum: track.track_number,
-                        discNum: track.media_number,
-                        genre: album?.genre?.name,
-                        date: album?.release_date_original,
-                        year: album?.release_date_original ? String(new Date(album.release_date_original).getFullYear()) : undefined,
-                        label: album?.label?.name,
-                        copyright: track.copyright,
-                        isrc: track.isrc,
-                        upc: album?.upc,
-                        artUrl: album?.image?.large ?? (track as any).image?.large,
-                        filename: formattedTitle,
+                        title: formatTitle(track) || 'Unknown title',
+                        artist: formatArtists(track) || 'Various Artists',
+                        album: formatTitle(album ?? track) || formatTitle(track) || 'Unknown album',
+                        // Provider adapters use zero/empty values for unknown
+                        // metadata. Those are absence, not validation failures —
+                        // omit them rather than rejecting the whole download.
+                        trackNum: positiveNumber(track.track_number),
+                        discNum: positiveNumber(track.media_number),
+                        genre: presentString(album?.genre?.name),
+                        date: presentString(album?.release_date_original),
+                        year: presentString(album?.release_date_original) ? String(new Date(album.release_date_original).getFullYear()) : undefined,
+                        label: presentString(album?.label?.name),
+                        copyright: presentString(track.copyright),
+                        isrc: presentString(track.isrc),
+                        upc: presentString(album?.upc),
+                        artUrl: presentString(album?.image?.large ?? (track as any).image?.large),
+                        filename: artifactBaseName(formattedTitle, 'track'),
                         applyMeta: settings.applyMetadata,
                         codec: eff.outputCodec,
                         bitrate: eff.bitrate,
@@ -738,7 +753,7 @@ export const createDownloadJob = async (
                             applyMeta: settings.applyMetadata,
                             tokens: getServiceTokens() as Record<string, string>,
                             country,
-                            zipName: formattedZipTitle,
+                            zipName: artifactBaseName(formattedZipTitle, 'album'),
                             trackNamePattern: settings.trackName,
                             albumArtSize: settings.albumArtSize,
                             albumArtQuality: settings.albumArtQuality,

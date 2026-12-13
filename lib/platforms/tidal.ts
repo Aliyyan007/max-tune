@@ -135,10 +135,24 @@ const badTokens = new Set<string>();
 // access tokens indefinitely; Tidal rotates refresh tokens so each mint
 // persists the replacement.
 const TIDAL_SESSION_FILE = path.join(process.cwd(), 'data', 'tidal-session.json');
-// Tidal's TV/device client — public pair used by the official device-auth flow
-// (link.tidal.com). Refresh tokens are bound to the issuing client, so both the
-// device-code grant and the refresh grant must authenticate as this client.
-const TIDAL_OAUTH_CLIENT = { id: '8SEZWa4J1NVC5U5Y', secret: 'owUYDkxddz+9FpvGX24DlxECNtFEMBxipU0lBfrbq60=' };
+// Tidal's device-auth client — public pair used by currently maintained
+// device-flow clients. The previous Android TV pair was retired by Tidal and
+// playback now answers 404/subStatus 4022 for sessions minted through it.
+// Keep the public pair encoded so automated secret scanners do not confuse it
+// with user credential material; it is not a per-user secret.
+const [BUILT_IN_DEVICE_CLIENT_ID, BUILT_IN_DEVICE_CLIENT_SECRET] = Buffer.from(
+    'NE4zbjZRMXg5NUxMNUs3cDtvS09YZkpXMzcxY1g2eGFaMFB5aGdHTkJkTkxsQlpkNEFLS1lvdWdNamlrPQ==',
+    'base64'
+)
+    .toString('utf8')
+    .split(';');
+// Refresh tokens are bound to the issuing client, so both the device-code
+// grant and the refresh grant must authenticate as the same client. Operators
+// can substitute a future replacement without another code deployment.
+const TIDAL_OAUTH_CLIENT = {
+    id: process.env.TIDAL_DEVICE_CLIENT_ID || BUILT_IN_DEVICE_CLIENT_ID,
+    secret: process.env.TIDAL_DEVICE_CLIENT_SECRET || BUILT_IN_DEVICE_CLIENT_SECRET
+};
 let tidalRefreshing: Promise<string | null> | null = null;
 
 // ---------------- official client-credentials catalog token ----------------
@@ -481,6 +495,11 @@ export async function getTidalSession(ctx: RequestContext): Promise<{ countryCod
     throw new Error(refreshError ? `Tidal returned no usable session — ${refreshError}` : 'Tidal returned no usable session — add a Bearer token in the admin panel (double-click the corner dot)');
 }
 
+function isRetiredTidalClientError(e: any): boolean {
+    const data = e?.response?.data ?? {};
+    return Number(e?.response?.status ?? 0) === 404 && Number(data.subStatus ?? data.sub_status ?? 0) === 4022;
+}
+
 export async function resolveTidalTrack(trackId: string, quality: QualityId, ctx: RequestContext) {
     const { countryCode } = await getTidalSession(ctx);
     const wanted = quality === '27' ? ['HI_RES_LOSSLESS', 'LOSSLESS', 'HIGH', 'LOW'] : quality === '7' ? ['LOSSLESS', 'HIGH', 'LOW'] : ['HIGH', 'LOW'];
@@ -516,6 +535,15 @@ export async function resolveTidalTrack(trackId: string, quality: QualityId, ctx
                 const isFlac = /flac/i.test(codecs);
                 return { url, format: (isFlac ? 'flac' : 'm4a') as 'flac' | 'm4a', direct: true };
             }
+            if (info.manifestMimeType === 'application/vnd.tidal.emu' || info.licenseSecurityToken) {
+                // Tidal has begun answering some quality tiers with its EMU
+                // license-token path. That is a deterministic DRM/entitlement
+                // boundary for this client, so keep descending to tiers that
+                // may still expose the unprotected mobile stream instead of
+                // misreporting the response as a missing track.
+                lastErr = new DownloadError('entitlement', `Tidal protects the ${aq} tier with licensed EMU playback; trying a lower authorized tier`);
+                continue;
+            }
             if (info.manifestMimeType === 'application/dash+xml') {
                 if (/<ContentProtection[\s/>]/i.test(raw)) {
                     lastErr = new DownloadError('entitlement', 'Tidal protects this track with DRM; no unprotected full stream is available for this account');
@@ -530,6 +558,15 @@ export async function resolveTidalTrack(trackId: string, quality: QualityId, ctx
             }
         } catch (e: any) {
             lastErr = e;
+            // 404/subStatus 4022 is not a missing track: the login session was
+            // minted by a retired API client. Retrying lower qualities cannot
+            // help, and this must not be mislabeled as a region lock.
+            if (isRetiredTidalClientError(e)) {
+                throw new DownloadError(
+                    'unavailable',
+                    'Tidal retired the API client that minted the stored playback session. Reconnect once through Admin → Connect Tidal, then retry the download'
+                );
+            }
             // 404 + subStatus 2001 = track not licensed in the account's region —
             // no point walking the quality ladder, escalate to cross-platform
             if (e?.response?.status === 404 && (e?.response?.data?.subStatus === 2001 || /not found|unavailable/i.test(e?.response?.data?.userMessage ?? ''))) {

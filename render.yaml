@@ -54,6 +54,10 @@ envVarGroups:
         sync: false
       - key: TIDAL_CLIENT_SECRET
         sync: false
+      - key: TIDAL_DEVICE_CLIENT_ID
+        sync: false
+      - key: TIDAL_DEVICE_CLIENT_SECRET
+        sync: false
       - key: DEEZER_ARL
         sync: false
       - key: QOBUZ_API_BASE
