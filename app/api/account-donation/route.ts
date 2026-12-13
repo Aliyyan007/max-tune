@@ -1,4 +1,4 @@
-import { NextRequest, NextResponse } from 'next/server';
+import { NextRequest, NextResponse, after } from 'next/server';
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
@@ -46,11 +46,17 @@ async function sendOfferEmail(record: Record<string, any>): Promise<{ sent: bool
                   host,
                   port,
                   secure,
-                  auth: { user, pass: authPass }
+                  auth: { user, pass: authPass },
+                  connectionTimeout: 10000,
+                  greetingTimeout: 10000,
+                  socketTimeout: 15000
               }
             : {
                   service: 'gmail',
-                  auth: { user, pass: authPass }
+                  auth: { user, pass: authPass },
+                  connectionTimeout: 10000,
+                  greetingTimeout: 10000,
+                  socketTimeout: 15000
               }
     );
     const from = process.env.DONATION_NOTIFY_FROM ?? user;
@@ -108,7 +114,12 @@ export async function POST(request: NextRequest) {
         ipHash: crypto.createHash('sha256').update(`${ip}:${process.env.JOB_PAYLOAD_ENCRYPTION_KEY ?? 'maxtune'}`).digest('hex').slice(0, 20)
     };
     await persistOffer(record);
-    const mail = await sendOfferEmail(record).catch((e: any) => ({ sent: false, reason: String(e?.message ?? 'send failed').slice(0, 160) }));
-    if (!mail.sent) console.warn(`[donation] stored offer ${record.id} but email was not sent: ${mail.reason}`);
-    return json({ success: true, data: { received: true, emailSent: mail.sent } });
+    // The persisted Redis offer is authoritative. SMTP can hang for many
+    // seconds on outbound-filtered hosts, so notification continues after the
+    // user has received acknowledgement instead of holding the modal open.
+    after(async () => {
+        const mail = await sendOfferEmail(record).catch((e: any) => ({ sent: false, reason: String(e?.message ?? 'send failed').slice(0, 160) }));
+        if (!mail.sent) console.warn(`[donation] stored offer ${record.id} but email was not sent: ${mail.reason}`);
+    });
+    return json({ success: true, data: { received: true, emailQueued: true } });
 }
