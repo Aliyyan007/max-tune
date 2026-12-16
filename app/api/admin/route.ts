@@ -77,8 +77,7 @@ export async function POST(request: NextRequest) {
                     listUserReports(80).catch(() => [])
                 ]);
                 const baseStats = admin.stats(jobStats());
-                const [sharedAppleWrapperUrl, sharedSiteNote, sharedDefaultTheme] = await Promise.all([
-                    getSettingShared('appleWrapperUrl').catch(() => undefined),
+                const [sharedSiteNote, sharedDefaultTheme] = await Promise.all([
                     getSettingShared('siteNote').catch(() => undefined),
                     getSettingShared('defaultTheme').catch(() => undefined)
                 ]);
@@ -87,7 +86,6 @@ export async function POST(request: NextRequest) {
                         ...baseStats,
                         settings: {
                             ...baseStats.settings,
-                            appleWrapperUrl: sharedAppleWrapperUrl ?? baseStats.settings.appleWrapperUrl,
                             siteNote: sharedSiteNote ?? baseStats.settings.siteNote,
                             defaultTheme: normalizeThemeValue(sharedDefaultTheme) ?? DEFAULT_THEME
                         }

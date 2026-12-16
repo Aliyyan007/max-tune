@@ -1,7 +1,7 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
-import { annotateToken, getSetting, pickToken } from '@/lib/token-pool';
+import { annotateToken, pickToken } from '@/lib/token-pool';
 import fs from 'fs';
 import path from 'path';
 import crypto from 'crypto';
@@ -10,7 +10,7 @@ import ffmpegPath from 'ffmpeg-static';
 import { amazonSegmentRanges } from '@/lib/amazon-ranges';
 import { scanFileDecode } from '@/lib/audio-decode-validation';
 import { probeAudioStreamInfo, appleQualityLabel, type AudioStreamInfo } from '@/lib/audio-quality';
-import { configuredAppleWrapperUrls, tryAcquireWrapperLease, type WrapperLease } from '@/lib/apple-wrapper-registry';
+import { tryAcquireWrapperLease, type WrapperLease } from '@/lib/apple-wrapper-registry';
 import { fetchWrapperJson, openWrapperProxy, type AppleWrapperEndpoint, type WrapperProxyHandle } from '@/lib/apple-wrapper-client';
 import { AccountCapacityError, accountCapacityPollMs } from '@/lib/account-scheduler';
 
@@ -681,15 +681,17 @@ async function markAppleRenditionBad(adamId: string, quality: string): Promise<v
     } catch {}
 }
 
-// Apple Music via amdl.exe — needs a running wrapper-lite service (user supplies Apple native
-// libraries) plus the account's media-user-token. Produces ALAC/AAC from Apple's own CDN.
-// Never crosses to another platform: region misses are remapped to the wrapper's
+// Apple Music via amdl.exe — needs a reachable fleet decryptor serving the
+// wrapper API (the native-lite decryptor service), plus a media-user-token
+// (fetched fresh from the decryptor when no configured token exists).
+// Produces ALAC/AAC from Apple's own CDN.
+// Never crosses to another platform: region misses are remapped to the decryptor's
 // storefront adamId (equivalents → ISRC → title), and CDN flake falls back ALAC→AAC
 // (still Apple .m4a).
 export async function downloadAppleNative(
     adamId: string,
     quality: 'alac-hi' | 'alac' | 'aac',
-    tokens: { appleMediaToken?: string; appleWrapper?: string; isrc?: string; title?: string; artist?: string; signal?: AbortSignal; onProgress?: (bytes: number) => void; jobId?: string }
+    tokens: { appleMediaToken?: string; isrc?: string; title?: string; artist?: string; signal?: AbortSignal; onProgress?: (bytes: number) => void; jobId?: string }
 ): Promise<NativeResult> {
     // Media-token resolution is deferred until wrapper health is known:
     // explicit job/pool tokens win, then a fresh token served live by the
@@ -700,69 +702,43 @@ export async function downloadAppleNative(
     // Windows dev uses amdl.exe; Render/Linux workers carry the ELF build as bin/amdl
     const amdl = [path.join(process.cwd(), 'bin', 'amdl.exe'), path.join(process.cwd(), 'bin', 'amdl')].find((p) => fs.existsSync(p));
     if (!amdl) throw new Error('bin/amdl[.exe] missing');
-    // Wrapper endpoints accept comma/JSON/numbered env formats. Registered
-    // decryptors carry auth/TLS/max-concurrency metadata; static endpoints use
-    // the fleet key when one is configured. Request-supplied URLs stay blocked
-    // in production unless the operator explicitly opts in (blind SSRF guard).
-    const allowUserWrapper = process.env.ALLOW_USER_APPLE_WRAPPER === '1' || process.env.NODE_ENV !== 'production';
-    const staticWrapperUrls = configuredAppleWrapperUrls(getSetting('appleWrapperUrl'));
-    const userWrapperUrls = String(tokens.appleWrapper ?? '')
-        .split(',')
-        .map((u) => u.trim().replace(/\/+$/, ''))
-        .filter((u) => /^https?:\/\//.test(u));
-    const wrapperList = allowUserWrapper && userWrapperUrls.length ? userWrapperUrls : staticWrapperUrls;
+    // Decryptors come exclusively from the authenticated fleet registry. The
+    // legacy static-endpoint path (APPLE_WRAPPER_URL et al.) is gone: dead
+    // static entries burned their full probe timeout inside every download's
+    // preparation phase, and registered decryptors are strictly superior —
+    // self-describing regions/concurrency, authenticated transport, atomic
+    // capacity. Verify reachability from this worker once; registry freshness
+    // alone does not prove this network path works.
     type Wrapper = AppleWrapperEndpoint & { url: string; regions: string[]; source?: string };
-    const staticMaxConcurrency = Math.max(1, Math.min(8, Number(process.env.APPLE_WRAPPER_MAX_CONCURRENCY ?? 1) || 1));
-
-    // Probe all wrappers in parallel — sequential /status checks put N×20s on
-    // the critical path when a wrapper is down.
-    const wrappers: Wrapper[] = (
-        await Promise.all(
-            wrapperList.map(async (u) => {
-                const endpoint: Wrapper = { url: u, regions: [], maxConcurrency: staticMaxConcurrency, source: 'static' };
+    const wrappers: Wrapper[] = [];
+    try {
+        const { listRegisteredWrappers } = await import('@/lib/apple-wrapper-registry');
+        const registered = await listRegisteredWrappers();
+        // Probe in parallel — a dead/sleeping decryptor must not serialize its
+        // full timeout into the preparation phase of every download.
+        const probed = await Promise.all(
+            registered.map(async (r) => {
+                const endpoint: Wrapper = {
+                    url: r.url,
+                    regions: r.regions,
+                    authRequired: r.authRequired,
+                    tlsFingerprint: r.tlsFingerprint,
+                    maxConcurrency: r.maxConcurrency ?? 1,
+                    source: 'registered'
+                };
                 try {
-                    const probe = await fetchWrapperJson(endpoint, '/status', 20000);
+                    const probe = await fetchWrapperJson(endpoint, '/status', 15000);
                     if (probe.status >= 400) return null;
-                    const regions = (probe.json?.data?.regions ?? []).map((x: string) => String(x).toLowerCase());
-                    return { ...endpoint, regions } as Wrapper;
+                    const regions = (probe.json?.data?.regions ?? endpoint.regions ?? []).map((x: string) => String(x).toLowerCase());
+                    return { ...endpoint, regions: regions.length ? regions : endpoint.regions } as Wrapper;
                 } catch {
                     return null;
                 }
             })
-        )
-    ).filter((w): w is Wrapper => !!w);
-
-    // Registered decryptors join automatically through the authenticated fleet
-    // API. Verify reachability from this worker once; registry freshness alone
-    // does not prove this network path works.
-    try {
-        const { listRegisteredWrappers } = await import('@/lib/apple-wrapper-registry');
-        const registered = await listRegisteredWrappers();
-        const known = new Set(wrappers.map((w) => w.url));
-        for (const r of registered) {
-            const endpoint: Wrapper = {
-                url: r.url,
-                regions: r.regions,
-                authRequired: r.authRequired,
-                tlsFingerprint: r.tlsFingerprint,
-                maxConcurrency: r.maxConcurrency ?? 1,
-                source: 'registered'
-            };
-            if (known.has(r.url)) {
-                const existing = wrappers.find((w) => w.url === r.url);
-                if (existing) Object.assign(existing, endpoint, { source: 'static+registered' });
-                continue;
-            }
-            try {
-                const probe = await fetchWrapperJson(endpoint, '/status', 15000);
-                if (probe.status >= 400) continue;
-                const regions = (probe.json?.data?.regions ?? endpoint.regions ?? []).map((x: string) => String(x).toLowerCase());
-                wrappers.push({ ...endpoint, regions: regions.length ? regions : endpoint.regions });
-                known.add(r.url);
-            } catch {}
-        }
+        );
+        for (const w of probed) if (w) wrappers.push(w);
     } catch {}
-    if (!wrappers.length) throw new Error('Apple wrapper-lite is not reachable — start or register a decryptor first, then retry');
+    if (!wrappers.length) throw new Error('no Apple decryptor is reachable — register a decryptor service first, then retry');
 
     // Idle wrappers probe first. Correctness still comes from the atomic lease
     // acquisition below; this ordering merely avoids obvious contention.

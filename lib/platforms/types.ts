@@ -11,7 +11,6 @@ export type ServiceTokens = {
     spotifyId?: string;
     spotifySecret?: string;
     appleMediaToken?: string;
-    appleWrapper?: string;
     amazonToken?: string;
 };
 

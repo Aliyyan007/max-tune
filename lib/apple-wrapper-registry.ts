@@ -23,16 +23,6 @@ export function wrapperLeaseMs(): number {
     return Math.max(60_000, Number(process.env.WRAPPER_LEASE_MS ?? 10 * 60 * 1000) || 10 * 60 * 1000);
 }
 
-function parseList(raw: string | undefined): string[] {
-    const value = String(raw ?? '').trim();
-    if (!value) return [];
-    try {
-        const parsed = JSON.parse(value);
-        if (Array.isArray(parsed)) return parsed.map((v) => String(v).trim()).filter(Boolean);
-    } catch {}
-    return value.split(',').map((v) => v.trim()).filter(Boolean);
-}
-
 function validWrapperUrl(url: string): boolean {
     try {
         const u = new URL(url);
@@ -40,26 +30,6 @@ function validWrapperUrl(url: string): boolean {
     } catch {
         return false;
     }
-}
-
-/** Statically configured wrapper endpoints. Comma/JSON list compatibility is
- * retained, and numbered variables make multi-decryptor env files readable:
- * APPLE_WRAPPER_URL_1…16 or APPLE_DECRYPTOR_URL_1…16. Admin appleWrapperUrl,
- * when present, keeps its historical precedence over env configuration. */
-export function configuredAppleWrapperUrls(adminSetting?: string): string[] {
-    const values: string[] = [];
-    const admin = parseList(adminSetting);
-    if (admin.length) values.push(...admin);
-    else {
-        values.push(...parseList(process.env.APPLE_WRAPPER_URL));
-        values.push(...parseList(process.env.APPLE_WRAPPER_URLS));
-        for (let i = 1; i <= 16; i++) {
-            values.push(...parseList(process.env[`APPLE_WRAPPER_URL_${i}`]));
-            values.push(...parseList(process.env[`APPLE_DECRYPTOR_URL_${i}`]));
-        }
-    }
-    if (!values.length && process.env.NODE_ENV !== 'production') values.push('http://127.0.0.1:12340');
-    return [...new Set(values.map((u) => u.replace(/\/+$/, '')).filter(validWrapperUrl))];
 }
 
 export async function listRegisteredWrappers(opts: { includeStale?: boolean } = {}): Promise<RegisteredWrapper[]> {
@@ -245,12 +215,11 @@ export async function annotateWrapperLoad<T extends { url: string; maxConcurrenc
     );
 }
 
-/** Admin snapshot of registered/static wrappers plus live lease occupancy. */
-export async function wrapperFleetSnapshot(staticUrls: string[] = configuredAppleWrapperUrls()): Promise<any[]> {
+/** Admin snapshot of registered decryptors plus live lease occupancy. */
+export async function wrapperFleetSnapshot(): Promise<any[]> {
     const registered = await listRegisteredWrappers({ includeStale: true });
     const byUrl = new Map<string, any>();
-    for (const url of staticUrls) byUrl.set(url, { url, source: 'static', regions: [], maxConcurrency: 1 });
-    for (const w of registered) byUrl.set(w.url, { ...w, source: byUrl.has(w.url) ? 'static+registered' : 'registered' });
+    for (const w of registered) byUrl.set(w.url, { ...w, source: 'registered' });
     return Promise.all(
         [...byUrl.values()].map(async (w) => {
             const state = await wrapperLeaseState(w.url).catch(() => ({ activeLeases: 0, holders: [] }));

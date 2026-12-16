@@ -1,11 +1,9 @@
 // Apple decryptor capacity discovery shared by the web status endpoints and
-// queue workers. Registered decryptors report their own maxConcurrency; static
-// endpoints use the operator's APPLE_WRAPPER_MAX_CONCURRENCY. The atomic wrapper
+// queue workers. Registered decryptors report their own maxConcurrency — the
+// fleet registry is the only source of truth. The atomic wrapper
 // leases remain the correctness boundary — this value only determines how many
 // Apple jobs the queue admits concurrently, avoiding useless claim/defer churn.
-import { configuredAppleWrapperUrls, listRegisteredWrappers } from './apple-wrapper-registry';
-import { fetchWrapperJson } from './apple-wrapper-client';
-import { getSetting } from './token-pool';
+import { listRegisteredWrappers } from './apple-wrapper-registry';
 import { cmd, queueCapacitySnapshot } from './queue';
 
 let cached: { at: number; capacity: number } | null = null;
@@ -74,29 +72,7 @@ export async function appleLaneInflightCap(): Promise<number> {
 
     let capacity = 0;
     const registered = await listRegisteredWrappers().catch(() => []);
-    const registeredUrls = new Set(registered.map((w) => w.url));
     for (const wrapper of registered) capacity += Math.max(1, Math.min(8, Number(wrapper.maxConcurrency ?? 1) || 1));
-
-    const staticMax = Math.max(1, Math.min(8, Number(process.env.APPLE_WRAPPER_MAX_CONCURRENCY ?? 1) || 1));
-    const staticUrls = configuredAppleWrapperUrls(getSetting('appleWrapperUrl')).filter((url) => !registeredUrls.has(url));
-    // Configured does not mean usable: operators often share one env file
-    // between development and production, leaving a loopback wrapper in the
-    // deployed configuration even though no decryptor runs inside the worker
-    // container. Probe static endpoints in parallel before counting them.
-    // Registered decryptors above are already self-describing fleet members;
-    // this reachability gate only applies to the compatibility static path.
-    const reachableStatic = await Promise.all(
-        staticUrls.map(async (url) => {
-            try {
-                const probeTimeout = Math.max(750, Number(process.env.APPLE_CAPACITY_PROBE_TIMEOUT_MS ?? 2500) || 2500);
-                const probe = await fetchWrapperJson({ url }, '/status', probeTimeout);
-                return probe.status > 0 && probe.status < 400 ? url : null;
-            } catch {
-                return null;
-            }
-        })
-    );
-    for (const url of reachableStatic) if (url) capacity += staticMax;
 
     // Keep a floor of one. A temporarily unregistered/cold decryptor must not
     // deadlock the lane; the per-wrapper atomic lease will defer work honestly

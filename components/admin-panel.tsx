@@ -308,11 +308,11 @@ const AdminPanel = () => {
                                                     <p className='ml-auto text-[10px] text-muted-foreground'>{w.activeLeases ?? 0}/{w.maxConcurrency ?? 1}</p>
                                                 </div>
                                                 <p className='mt-0.5 text-[10px] text-muted-foreground truncate'>
-                                                    {(w.regions ?? []).join(',') || 'regions unknown'} · {w.source ?? 'static'} · {w.transport ?? 'http'} · {w.authRequired === false ? 'unauthenticated' : 'authenticated'}
+                                                    {(w.regions ?? []).join(',') || 'regions unknown'} · {w.transport ?? 'http'} · {w.authRequired === false ? 'unauthenticated' : 'authenticated'}
                                                 </p>
                                             </div>
                                         ))}
-                                        {!(fleet.wrappers ?? []).length && <p className='text-[10px] text-muted-foreground'>No Apple decryptors registered or statically configured.</p>}
+                                        {!(fleet.wrappers ?? []).length && <p className='text-[10px] text-muted-foreground'>No Apple decryptors registered in the fleet.</p>}
                                     </div>
                                     {(() => {
                                         const occupied = (fleet.accounts ?? []).filter((a: any) => (a.activeLeases ?? 0) > 0 || a.cooldownUntil).slice(0, 10);
@@ -503,18 +503,6 @@ const AdminPanel = () => {
                                 Shown above the Max Tune logo on the clean home page. Keep it short; multiline text is supported. Save an empty value to hide it.
                             </p>
                         </div>
-                        <Separator />
-                        <div className='space-y-2'>
-                            <p className='font-medium text-sm'>Apple wrapper-lite URL</p>
-                            <AppleWrapperSetting
-                                current={stats?.settings?.appleWrapperUrl}
-                                onSave={(v) => mutate(() => adminCall(authed!, 'set-setting', { key: 'appleWrapperUrl', value: v }))}
-                            />
-                            <p className='text-[10px] text-muted-foreground'>
-                                Where the wrapper-lite decryption service listens. Default is http://127.0.0.1:12340 — only set this if it runs
-                                elsewhere (e.g. a LAN box or remote host). Comma-separate multiple wrappers for multi-region accounts.
-                            </p>
-                        </div>
                     </div>
                 </SheetContent>
             </Sheet>
@@ -661,24 +649,6 @@ const TidalRefreshSetting = ({ onSave }: { onSave: (v: string) => void }) => {
     return (
         <div className='flex gap-2'>
             <Input type='password' placeholder='Paste refresh token…' value={val} onChange={(e) => setVal(e.target.value)} className='text-xs' />
-            <Button type='button' size='sm' variant='outline' onClick={() => onSave(val)}>
-                Save
-            </Button>
-        </div>
-    );
-};
-
-const AppleWrapperSetting = ({ current, onSave }: { current?: string | null; onSave: (v: string) => void }) => {
-    const [val, setVal] = useState(current ?? '');
-    useEffect(() => setVal(current ?? ''), [current]);
-    return (
-        <div className='flex gap-2'>
-            <Input
-                placeholder='http://127.0.0.1:12340 (default)'
-                value={val}
-                onChange={(e) => setVal(e.target.value)}
-                className='text-xs'
-            />
             <Button type='button' size='sm' variant='outline' onClick={() => onSave(val)}>
                 Save
             </Button>

@@ -14,7 +14,7 @@ Max Tune is built and maintained by **Aliyyan**. It is a substantial multi-platf
 | **Spotify** | web-player/catalog metadata | connected Spotify session through the admin OAuth flow | full native audio depends on the connected account; when native access is unavailable, a provider-owned 30-second preview may be served only as a clearly labeled preview |
 | **Tidal** | public catalog metadata through OAuth client-credentials tokens (`TIDAL_CLIENT_ID`/`TIDAL_CLIENT_SECRET`, with a compatibility catalog-only fallback) | valid user session plus track entitlement/region availability | expired or missing user sessions cannot produce full audio; Tidal's own anonymous/web preview may be served as a clearly labeled preview |
 | **Amazon Music** | gateway metadata | Amazon session/token, Widevine device material, and track entitlement | expired gateway JWTs are refreshed from the stored Amazon session when possible; unentitled/free-tier tracks fail explicitly after license validation |
-| **Apple Music** | official catalog API | `wrapper-lite` plus an Apple media user token for an account with an active Apple Music subscription | if the native path is unavailable or fails terminally, the same-provider iTunes preview may be served as a clearly labeled preview; it is never represented as a full track |
+| **Apple Music** | official catalog API | a registered decryptor service (separate `apple-decryptor-max-tune` repo) holding an Apple Music session for an account with an active subscription | if the native path is unavailable or fails terminally, the same-provider iTunes preview may be served as a clearly labeled preview; it is never represented as a full track |
 
 The downloader never substitutes audio from a different provider in strict download mode and never uses yt-dlp for platform audio.
 
@@ -33,7 +33,7 @@ For Qobuz, Deezer, Tidal, Apple Music, and Amazon Music, playback credentials ro
 - **Observability** — `/api/health`, `/api/ready`, `/api/metrics`, `/api/platform-health`, worker `/`, `/ready`, `/metrics`.
 - **Security posture** — no default admin password, admin rate limiting, optional AES-GCM encryption of Redis job payloads/shared credential state, no provider tokens in job-status responses.
 
-Queue mode is enabled when `UPSTASH_REDIS_URL` and `UPSTASH_REDIS_TOKEN` are configured. Without them the app retains the local in-process download path for development/single-user use. In production the legacy direct `/api/stream-audio` path is disabled by default (`ENABLE_LEGACY_STREAM_AUDIO=1` re-enables it deliberately), and request-supplied Apple wrapper URLs are ignored unless `ALLOW_USER_APPLE_WRAPPER=1` because arbitrary wrapper endpoints would otherwise create a blind-SSRF risk.
+Queue mode is enabled when `UPSTASH_REDIS_URL` and `UPSTASH_REDIS_TOKEN` are configured. Without them the app retains the local in-process download path for development/single-user use. In production the legacy direct `/api/stream-audio` path is disabled by default (`ENABLE_LEGACY_STREAM_AUDIO=1` re-enables it deliberately). Apple decryption capacity comes exclusively from decryptor services self-registered through the authenticated fleet control plane — arbitrary endpoint configuration is impossible by design.
 
 ## Production deployment (Render blueprint)
 
@@ -50,7 +50,7 @@ Required shared infrastructure secrets:
 - `JOB_PAYLOAD_ENCRYPTION_KEY` — strong random secret
 - `ADMIN_PASSWORD` — strong unique password
 
-Provider credentials are environment-specific: `QOBUZ_APP_ID`, `QOBUZ_SECRET`, `QOBUZ_AUTH_TOKENS`, `DEEZER_ARL`, `TIDAL_CLIENT_ID`/`TIDAL_CLIENT_SECRET` for public Tidal metadata plus `TIDAL_ACCESS_TOKEN`/`TIDAL_REFRESH_TOKEN` for playback, `SPOTIFY_SESSION_JSON`, `APPLE_MEDIA_USER_TOKEN`, `APPLE_WRAPPER_URL`, `AMAZON_MUSIC_TOKEN`/`AMAZON_SESSION_JSON`/`AMAZON_DEVICE_WVD_B64` as applicable. The admin API also accepts an authenticated `import-amazon-session` action; it stores the session in the encrypted Redis bridge so both web and worker can refresh expired gateway JWTs after ephemeral redeploys.
+Provider credentials are environment-specific: `QOBUZ_APP_ID`, `QOBUZ_SECRET`, `QOBUZ_AUTH_TOKENS`, `DEEZER_ARL`, `TIDAL_CLIENT_ID`/`TIDAL_CLIENT_SECRET` for public Tidal metadata plus `TIDAL_ACCESS_TOKEN`/`TIDAL_REFRESH_TOKEN` for playback, `SPOTIFY_SESSION_JSON`, `APPLE_MEDIA_USER_TOKEN` (fallback only — workers fetch fresh media tokens live from the decryptor fleet), `AMAZON_MUSIC_TOKEN`/`AMAZON_SESSION_JSON`/`AMAZON_DEVICE_WVD_B64` as applicable. The admin API also accepts an authenticated `import-amazon-session` action; it stores the session in the encrypted Redis bridge so both web and worker can refresh expired gateway JWTs after ephemeral redeploys.
 
 Production queue mode requires R2. Redis-inline media results are a development fallback only (`ALLOW_INLINE_RESULTS=1`) and are deliberately disabled in production.
 
@@ -59,24 +59,21 @@ Production queue mode requires R2. Redis-inline media results are a development 
 The Render blueprint currently sets `WORKER_CONCURRENCY=3` because download jobs are predominantly network-bound and multi-user FIFO waiting is otherwise severe. Monitor CPU, disk, provider errors, and wrapper stability; horizontal worker instances remain the safer way to scale beyond a small concurrency value. Use:
 
 - `WORKER_CAPS=generic` for normal workers.
-- `WORKER_CAPS=generic,apple` only where `APPLE_WRAPPER_URL` is reachable.
+- `WORKER_CAPS=generic,apple` where Apple jobs should run (needs the fleet shared key so workers can reach registered decryptors).
 
 Set `WORKER_PUBLIC_URL` to the worker service's externally reachable base URL (for this deployment, `https://max-tune-worker.onrender.com`) so the web service can hand browsers a tokenized direct-artifact URL. The direct lane is an optimization, not the correctness path: jobs still upload to and verify against R2 before completion.
 
 Workers heartbeat their leases. Crash recovery is automatic; transient network/tool failures retry with backoff. Where a provider legitimately exposes a same-provider preview, entitlement failure degrades to that labeled preview instead of a silent full-track fake; otherwise region/entitlement failures are terminal and explicit.
 
-## Apple Music wrapper
+## Apple Music decryptor fleet
 
-`wrapper-lite` is the one component that needs an always-on machine. It is an unauthenticated decryption service, so restrict network access to trusted worker egress addresses.
+Apple full-track downloads are produced with the help of standalone decryptor services — the separate [`apple-decryptor-max-tune`](https://github.com/Aliyyan007/apple-decryptor-max-tune) repo. Each service runs the AMDL-Web native-lite decryptor on loopback behind a Bearer-authenticated proxy, holds one Apple Music account session, and self-registers into this repo's fleet control plane (`/api/fleet`) with periodic heartbeats. Workers discover registered decryptors through Redis, probe them in parallel, fetch fresh media-user tokens from them live, and lease capacity atomically per job.
 
-Options:
+Key properties:
 
-- **GCP always-free e2-micro** — Debian + QEMU TCG; see the detailed recipe in `AGENTS.md`.
-- **Any always-on Linux machine** — `wrapper-lite-rootless` (user namespaces, no QEMU).
-- **Windows machine** — `tools\wrapper\wrapper-lite-qemu.exe` while that machine is running.
-- **No wrapper** — Apple metadata works; full-track downloads cannot be produced, but the same-provider iTunes preview can still be served with explicit preview labeling.
-
-`APPLE_WRAPPER_URL` accepts a comma-separated list for multiple storefronts.
+- **No Apple credentials live in this repo or its env** — the account session exists only inside the decryptor service (plus its encrypted self-synced backup). The fleet shared key only authenticates Max Tune's own services to each other; it is not an Apple credential.
+- **Scaling = more decryptors, each with its own Apple account** — capacity aggregates automatically; there is nothing to configure here when a decryptor joins or leaves.
+- **No decryptor registered** — Apple metadata still works; full-track downloads cannot be produced, but the same-provider iTunes preview can still be served with explicit preview labeling.
 
 ## Local development
 
@@ -128,10 +125,10 @@ The image is based on Node 22 Alpine and provisions the pinned Python native-too
 
 ### Apple downloads fail
 
-1. Check `/api/platform-health` → `apple.details` and wrapper regions.
-2. Verify `APPLE_MEDIA_USER_TOKEN` is present and not expired.
-3. Verify every comma-separated `APPLE_WRAPPER_URL` is reachable from the worker, not merely from your browser.
-4. Confirm the track exists in one of the wrapper account storefronts. Region locks are honest failures unless another Apple storefront adamId is available.
+1. Check `/api/platform-health` → `apple.details` and decryptor regions.
+2. Confirm a decryptor is registered and fresh (admin panel fleet view) — a sleeping or crashed decryptor service is the most common cause.
+3. `APPLE_MEDIA_USER_TOKEN` is only a fallback; if decryption itself fails while metadata works, the decryptor's account session may need re-seeding (see the decryptor repo README).
+4. Confirm the track exists in one of the decryptor account storefronts. Region locks are honest failures unless another Apple storefront adamId is available.
 
 ### Spotify downloads fail
 

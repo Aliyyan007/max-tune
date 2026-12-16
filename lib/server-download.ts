@@ -831,7 +831,6 @@ async function rawProduce(source: string, trackId: string, spec: DownloadSpec, c
                 r = await serializeAppleNative(() =>
                     downloadAppleNative(trackId, aQ, {
                         appleMediaToken: spec.tokens?.appleMediaToken,
-                        appleWrapper: spec.tokens?.appleWrapper,
                         isrc: spec.isrc,
                         title: spec.title,
                         artist: spec.artist,
@@ -887,14 +886,12 @@ async function* singleGetGen(url: string): AsyncGenerator<Buffer> {
     yield* up.stream as any;
 }
 
-// The shared wrapper-lite is a single weak QEMU guest: parallel amdl decrypt
-// sessions interleave fragment round-trips on one vCPU and every session hits
-// amdl's internal response timeouts (observed as repeat mid-decrypt stalls at
-// the same positions under concurrent load, while solo downloads succeed).
-// Bound native Apple resolutions within this worker process. Cross-worker
-// correctness is enforced by atomic decryptor leases and queue lane capacity;
-// this local limit is memory/process protection only, so fleet-capable
-// decryptors are not forced down to one job per worker.
+// Bound native Apple resolutions within this worker process: parallel amdl
+// decrypt sessions on a weak worker CPU multiply memory and fragment
+// round-trips. Cross-worker correctness is enforced by atomic decryptor
+// leases and queue lane capacity; this local limit is memory/process
+// protection only, so fleet-capable decryptors are not forced down to one
+// job per worker.
 const APPLE_NATIVE_LOCAL_CONCURRENCY = Math.max(1, Math.min(8, Number(process.env.APPLE_NATIVE_LOCAL_CONCURRENCY ?? 3) || 3));
 const appleNativeSlots = new Semaphore(APPLE_NATIVE_LOCAL_CONCURRENCY);
 async function serializeAppleNative<T>(fn: () => Promise<T>): Promise<T> {

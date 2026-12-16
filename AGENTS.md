@@ -170,82 +170,54 @@ $env:BASE="http://localhost:3100"; node tools/test-suite.mjs  # strict e2e suite
 The suite exercises search/album/artist/download (incl. ffprobe container +
 embedded-art checks), admin auth, and the album-zip flow for every platform.
 
-## Apple pipeline (wrapper-lite + amdl)
+## Apple pipeline (native-lite decryptor fleet + amdl)
 
-- **`bin/amdl.exe`** (zhaarey apple-music-downloader) needs the **`wrapper-lite`
-  HTTP service** — `tools\wrapper\wrapper-lite-qemu.exe`, a self-contained QEMU
-  guest that boots Apple's decryption environment. Source: `github.com/
-  WorldObservationLog/wrapper`, `lite` branch — the Windows CI artifact
-  (`wrapper-lite-qemu-windows-x86_64`) bundles QEMU + the guest image.
-- **One-time login:** `wrapper-lite-qemu.exe --login "appleid:pass"` → type the
-  2FA code → session caches into `qemu/data.img` permanently. Then plain
-  `.\wrapper-lite-qemu.exe` serves `http://127.0.0.1:12340` (endpoints
-  `/m3u8 /key /lyrics /license /webplayback /status`).
-- **`APPLE_WRAPPER_URL` accepts a comma-separated list** — each instance can
-  hold a different-region account; per-track probing picks whichever wrapper's
-  region serves the adamId. Admin panel can set it server-side too.
-- **Region locks:** the wrapper only decrypts what its account's storefront
-  licenses (`/status` → `regions`). On a lock, `downloadAppleNative` first
-  re-resolves the recording under a different per-region adamId (ISRC →
-  title+artist search in the storefront — same platform, still "apple");
-  if genuinely absent it throws "region-locked" — there is no cross-platform
-  audio fallback, the error surfaces to the user.
-- amdl needs `media.get-m3u8-mode: "all"` (avoids Invalid CKC) and canonical
-  `…/album/<collectionId>?i=<trackId>` URLs — bare `/song/<id>` 404s. Both are
-  handled in `native-tools.ts`.
-- Keep `general.max-memory-limit` tiny in generated amdl configs
-  (`AMDL_MAX_MEMORY_LIMIT_MB`, default 1). Larger values make amdl buffer the
-  encrypted input and decrypted output in memory; large hi-res jobs can OOM a
-  512Mi worker before the quality ladder reaches ALAC/AAC fallback. Disk
-  streaming is the intended production path.
-- Use the upstream amdl v0.1.4+ binaries in `bin/` (hashes in
-  `bin/checksums.txt`). v0.1.0-era binaries predate the FairPlay key-rotation
-  and bounded ALAC-repair fixes. Verify release assets against upstream
-  `checksums.txt` before replacing them.
-- The Apple ladder is metadata-aware: amp-api `audioTraits` decides whether a
-  hi-res probe, standard-lossless probe, or AAC-only path is even meaningful.
-  Traits do NOT prove bitstream health — decode validation remains mandatory.
-  If ALAC corruption is reproduced, the AAC fallback is warmed in parallel and
-  the corrupt rendition is remembered for 24h so repeat downloads skip directly
-  to the best valid Apple rendition.
-- Public wrapper federation is gRPC-only (`wm.wol.moe`) — no public lite-HTTP
-  endpoints exist; multi-region means a second local wrapper + account.
-
-### Hosting standalone decryptors (current — native-lite era)
-
-Production decryptors are instances of the separate
-`apple-decryptor-max-tune` repo (native-lite edition): the AMDL-Web
-`native-lite` runtime (Apple's Android client libraries loaded in-process —
-no QEMU/VM/root) behind an authenticated reverse proxy, typically as its own
-Render web service. Architecture facts:
-
-- the wrapper-lite API stays bound to loopback inside the service; the public
-  surface is a Bearer-authenticated proxy. `/healthz` is open for Render/uptime
-  checks; `/status` is open but SANITIZED (regions/version only — the account
-  identity is stripped) so the unauthenticated probe in platform-health stays
-  truthful. Everything else requires `Authorization: Bearer <fleet secret>`.
-- TLS is Render-edge managed and publicly trusted — workers validate it with
-  normal CA verification (`lib/apple-wrapper-client.ts` skips pinning when the
-  registration carries no tlsFingerprint). No self-signed machinery.
-- **session relay**: decryptors hold no R2/Redis credentials — only the fleet
-  secret. They push/pull AES-256-GCM-encrypted session snapshots through
-  `/api/fleet` actions `decryptor-session-push`/`pull` (storage:
-  `lib/decryptor-session-store.ts`, R2 prefix `decryptor-session/` — outside
-  the artifact namespace, never LRU-evicted). The encryption key is derived
-  from the fleet secret decryptor-side; the relay only handles ciphertext.
-  Bootstrapping a fresh Apple login: run the decryptor repo's
-  `tools/bootstrap-session.mjs` locally — instances self-heal within one sync
-  cycle, no redeploy.
-- registrations are origin-only URLs (`https://<service>.onrender.com` — no
-  path) heartbeated every 45s; entries go stale after 120s. `maxConcurrency`
-  (default 3) is leased atomically per URL and aggregated into Apple lane
-  capacity. The scaling unit is one decryptor service per Apple ACCOUNT —
-  per-account abuse risk, not software throughput, is the real ceiling.
-
-Workers cannot pass custom auth headers through `amdl` directly. They open a
-short-lived loopback proxy (`lib/apple-wrapper-client.ts`) that injects Bearer
-authentication before forwarding. Static local unauthenticated wrappers remain
-a compatibility path, but registered fleet decryptors are the protected path.
+- **Downloads**: `bin/amdl.exe` / `bin/amdl` (zhaarey apple-music-downloader)
+  produces ALAC/AAC from Apple's own CDN. It needs a service speaking the
+  wrapper HTTP API (`/m3u8 /key /license /lyrics /status /token`) plus a
+  media-user-token. Use upstream amdl v0.1.4+ binaries (hashes in
+  `bin/checksums.txt`); verify release assets before replacing.
+- **The decryptor fleet is the ONLY source of decryption capacity.** The legacy
+  QEMU wrapper-lite and the static `APPLE_WRAPPER_URL` endpoint configuration
+  are gone entirely — dead static entries burned their full probe timeout in
+  every download's preparation phase. Decryptors are standalone services
+  (repo `apple-decryptor-max-tune`) that run AMDL-Web native-lite on loopback,
+  front it with a Bearer-authenticated proxy, and self-register through the
+  authenticated `/api/fleet` control plane with 45s heartbeats. Registration
+  lives in Redis hash `applewrappers`; entries staler than ~120s are ignored.
+  There is no admin-panel wrapper URL setting anymore — a decryptor joins by
+  heartbeating, leaves by stopping.
+- **Per-download flow** (all in `downloadAppleNative`, lib/platforms/native-tools.ts):
+  registered decryptors are probed in parallel (a dead/sleeping one must not
+  serialize its timeout), a fresh media-user-token is fetched live from a
+  healthy decryptor when no job/pool token exists (decryptor sessions rotate
+  tokens continuously, so a live answer is always fresher than any copied
+  snapshot; the static `APPLE_MEDIA_USER_TOKEN` env is merely a fallback),
+  serveability is probed per region, an atomic Redis lease is acquired per
+  decryptor (capacity = each registration's maxConcurrency, clamped 1-8), and
+  amdl talks to the decryptor through a short-lived loopback proxy
+  (`openWrapperProxy`) that injects Bearer auth — amdl itself cannot send
+  custom headers. Leases are renewed while the job lives and released in
+  finally; the lane-wide admission cap is `appleLaneInflightCap` in
+  apple-capacity.ts (sum of registered capacity, floor 1).
+- **Region locks**: each decryptor decrypts only what its account's storefront
+  licenses (`/status` → regions). On a lock the track is re-resolved under a
+  different per-region adamId (equivalents → ISRC → title search); genuinely
+  absent means an honest region error, never cross-platform substitution.
+- amdl needs `media.get-m3u8-mode: "all"` and canonical
+  `…/album/<collectionId>?i=<trackId>` URLs — bare `/song/<id>` 404s. Keep
+  `general.max-memory-limit` tiny (default 1MB) so large hi-res jobs stream
+  to disk instead of buffering in memory.
+- The quality ladder is metadata-aware: amp-api audioTraits decides whether a
+  hi-res probe is even meaningful. Decode validation remains mandatory; corrupt
+  renditions are remembered for 24h and AAC fallback is warmed in parallel.
+- **Decryptor service internals** live in the separate repo: session files ARE
+  the Apple credential (created by a one-time local login), synced as an
+  AES-256-GCM archive through additive `/api/fleet` relay actions into R2 —
+  the main system stores ciphertext it cannot read, and boot-time restore makes
+  redeploys/restarts zero-touch. The Apple account session is never configured
+  in this repo or its env; the fleet shared key only authenticates Max Tune's
+  own services to each other.
 
 ## Upstream API architecture (per platform)
 
@@ -318,11 +290,11 @@ a compatibility path, but registered fleet decryptors are the protected path.
 - **Spotify audio downloads** (librespot via `tools/spotify-native.py` +
   OAuth session) are independent of the metadata path — unaffected by any
   pathfinder hash rotation.
-- **Apple** first tries the wrapper+amdl native path when
-  `APPLE_MEDIA_USER_TOKEN`/`APPLE_WRAPPER_URL` are present. If that path is
+- **Apple** first tries the decryptor-fleet+amdl native path when a decryptor
+  is registered in the fleet. If that path is
   unavailable or fails terminally, the same-provider iTunes preview may be
   served as a clearly labeled degraded artifact; it is never represented as a
-  full track. With wrapper + media token on an active Apple Music subscription,
+  full track. With a decryptor + media token on an active Apple Music subscription,
   amdl decrypts at the account's region; cross-region adamIds get re-resolved
   in the serving wrapper's storefront (itunes `country=<region>`) — still the
   same platform, never another provider's audio.
@@ -363,8 +335,6 @@ a compatibility path, but registered fleet decryptors are the protected path.
 - **`parseArtistData` is Qobuz-array-only** — adapters return `releases` as a
   keyed object; guard with `Array.isArray` before touching `.length`/`.forEach`
   or every non-Qobuz artist dialog throws into the catch toast.
-- **QEMU/wrapper must stay running** for Apple downloads — it dies with its
-  parent shell; restart `tools\wrapper\wrapper-lite-qemu.exe` for daily use.
 
 ## Production queue architecture (current)
 
@@ -512,21 +482,16 @@ a compatibility path, but registered fleet decryptors are the protected path.
   `npm run sync:worker-standalone` rebuilds the bundle and copies everything in one
   step (`tools/sync-worker-standalone.mjs`) — sync + commit + push is the entire
   worker-update workflow.
-- **Apple decryptor fleet**: `lib/apple-wrapper-registry.ts` — standalone wrappers
-  self-register in the Redis `applewrappers` hash via `apple-decryptor/register.mjs`
-  (zero-dependency sidecar, heartbeats /status regions every 45s, deregisters on
-  shutdown; entries go stale after 120s; `WRAPPER_PUBLIC_URL=auto:gcp` re-resolves
-  the VM external IP from the GCP metadata server every heartbeat so ephemeral-IP
-  rotation self-heals). `downloadAppleNative` merges registered wrappers with static
-  `APPLE_WRAPPER_URL` (deduped, re-probed), prefers un-leased wrappers while
-  configured order breaks ties, and holds a 5-min Redis lease (`wrapperlease:*`,
-  renewed during long amdl runs) for the decryption duration so parallel jobs spread
-  across instances. Lease failures never block downloads. `apple-decryptor/setup.sh`
-  provisions a fresh Debian VM end-to-end: docker, the upstream NATIVE x86_64
-  wrapper-lite release (no QEMU — the current upstream distribution is the
-  wrapper+rootfs zip built through their own Dockerfile), a restart-persistent
-  container, and the systemd sidecar service. The QEMU/data.img recipe further up
-  this file describes the LEGACY deployment; new decryptors use the native flow.
+- **Apple decryptor fleet**: `lib/apple-wrapper-registry.ts` — decryptor services
+  self-register in the Redis `applewrappers` hash through the authenticated
+  `/api/fleet` control plane (heartbeats every 45s, deregistration on shutdown;
+  entries go stale after ~120s). `downloadAppleNative` uses registered decryptors
+  exclusively (re-probed in parallel per job), prefers un-leased decryptors, and
+  holds a Redis lease (renewed during long amdl runs) for the decryption duration
+  so parallel jobs spread across instances. The current decryptor implementation
+  is the Render-hosted native-lite service in the separate `apple-decryptor-max-tune`
+  repo — see the Apple pipeline section above; this bullet's predecessors (GCP
+  QEMU sidecar, static endpoints) are fully retired.
 - **Web push**: `public/sw.js` + `components/push-manager.tsx` + `app/api/push-subscribe`.
   Permission is asked lazily inside the real download-click gesture (`__maxtuneAskPush`),
   never on page load. Each browser generates a random local `pushDevice` id
@@ -572,12 +537,13 @@ a compatibility path, but registered fleet decryptors are the protected path.
   wrapper are intermittent (the same track failed at the same fragment position
   twice, then a fresh job produced the full 69.6MB hi-res ALAC first-try).
   Deterministic failures (region/entitlement/auth) must never retry.
-- Native Apple resolutions remain serialized inside each worker process, and
-  are now also serialized across the fleet by atomic wrapper leases. A weak
-  QEMU/e2-micro decryptor should start at `WRAPPER_MAX_CONCURRENCY=1`; extra
-  Apple jobs are deferred in the queue instead of piling onto the same wrapper.
-  Scale the Apple lane with the number/capacity of decryptors, not with worker
-  count.
+- Native Apple resolutions remain bounded inside each worker process, and are
+  serialized across the fleet by atomic decryptor leases. Each decryptor service
+  reports its own `WRAPPER_MAX_CONCURRENCY` (the Render native-lite service runs
+  comfortably at 3 on the free tier); extra Apple jobs are deferred in the queue
+  instead of piling onto the same decryptor. Scale the Apple lane with the
+  number/capacity of decryptors — each with its own Apple account — never by
+  pushing one account harder.
 - Dedupe keys must never capture terminal PREVIEW jobs. A preview is a degraded
   placeholder; attaching re-downloads to it for 24h locked users into 30s clips
   even after the native path recovered (this was the user-visible "always a

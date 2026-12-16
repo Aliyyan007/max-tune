@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getSetting, tokensFor } from '@/lib/token-pool';
+import { tokensFor } from '@/lib/token-pool';
 import { getTidalSession } from '@/lib/platforms/tidal';
 import { listRegisteredWrappers } from '@/lib/apple-wrapper-registry';
 import fs from 'fs';
@@ -47,13 +47,13 @@ export async function GET() {
     const spotifySession = !!process.env.SPOTIFY_SESSION_JSON || files.some((f) => f.startsWith('spotify-') && f.endsWith('.json'));
     const spotifyMeta = !!(process.env.SPOTIFY_CLIENT_ID && process.env.SPOTIFY_CLIENT_SECRET);
     const appleToken = tokensFor('apple', 'APPLE_MEDIA_USER_TOKEN').length > 0;
-    const wrapperUrl = getSetting('appleWrapperUrl') || process.env.APPLE_WRAPPER_URL || 'http://127.0.0.1:12340';
-    // Health must reflect the real fleet the worker will use: statically configured
-    // endpoints plus fresh self-registered decryptors. URLs themselves stay
-    // server-side; only counts/regions are exposed.
-    const registeredWrappers = appleToken ? await listRegisteredWrappers().catch(() => []) : [];
-    const allWrapperUrls = [...new Set([...wrapperUrl.split(',').map((u) => u.trim()).filter(Boolean), ...registeredWrappers.map((w) => w.url)])];
-    const wrapper = appleToken ? await wrapperSummary(allWrapperUrls.join(',')) : { up: false, count: 0, regions: [], detail: 'media user token missing' };
+    // Health reflects the real fleet the worker uses: self-registered decryptors
+    // only. URLs stay server-side; counts/regions are all that is exposed.
+    const registeredWrappers = await listRegisteredWrappers().catch(() => []);
+    const wrapper = registeredWrappers.length
+        ? await wrapperSummary(registeredWrappers.map((w) => w.url).join(','))
+        : { up: false, count: 0, regions: [], detail: 'no decryptor registered' };
+    if (!appleToken && wrapper.up) wrapper.detail += '; media user token fallback missing';
 
     const qobuzConfigured = !!(process.env.QOBUZ_APP_ID && process.env.QOBUZ_SECRET && process.env.QOBUZ_AUTH_TOKENS);
     const deezerConfigured = tokensFor('deezer', 'DEEZER_ARL').length > 0;

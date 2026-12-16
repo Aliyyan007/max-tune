@@ -3,7 +3,7 @@
 // orchestrates and redirects; it never buffers or transcodes queue-mode media.
 //
 //   WORKER_CAPS=generic          poll only the generic queue
-//   WORKER_CAPS=generic,apple    also poll apple (needs APPLE_WRAPPER_URL reachable)
+//   WORKER_CAPS=generic,apple    also poll apple (needs a reachable fleet decryptor)
 //   WORKER_CONCURRENCY=3         jobs per worker process; Redis still enforces the global cap
 //
 // Bundled to worker.mjs via `npm run build:worker` — no runtime dependency on next.

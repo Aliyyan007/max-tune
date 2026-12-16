@@ -114,7 +114,7 @@ const mask = (t: string) => (t.length <= 10 ? '•'.repeat(t.length) : t.slice(0
 
 // ---- server-side runtime settings (admin-managed, persisted) ----
 // Non-token config that ops may change without a redeploy — e.g. the
-// wrapper-lite URL amdl should call. Keys are plain strings, values persisted
+// front-page note or default theme. Keys are plain strings, values persisted
 // to data/settings.json.
 
 const SETTINGS_FILE = path.join(process.cwd(), 'data', 'settings.json');
@@ -140,7 +140,7 @@ export function getSetting(key: string): string | undefined {
 }
 
 /** Keys admin is allowed to set remotely. */
-export const SETTABLE_KEYS = new Set(['appleWrapperUrl', 'tidalRefreshToken', 'siteNote', 'defaultTheme']);
+export const SETTABLE_KEYS = new Set(['tidalRefreshToken', 'siteNote', 'defaultTheme']);
 
 export function setSetting(key: string, value: string) {
     if (!SETTABLE_KEYS.has(key)) throw new Error(`unknown setting ${key}`);
@@ -387,7 +387,6 @@ export const admin = {
             jobs,
             poolStats,
             settings: {
-                appleWrapperUrl: getSetting('appleWrapperUrl') ?? null,
                 siteNote: getSetting('siteNote') ?? null,
                 defaultTheme: normalizeThemeValue(getSetting('defaultTheme')) ?? DEFAULT_THEME
             }
