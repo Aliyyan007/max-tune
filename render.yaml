@@ -68,8 +68,6 @@ envVarGroups:
         sync: false
       - key: QOBUZ_AUTH_TOKENS
         sync: false
-      - key: APPLE_WRAPPER_URL
-        sync: false
       # Internal shared encryption secret — Render generates one random 256-bit
       # value in the env group, so web and worker always decrypt the same jobs.
       - key: JOB_PAYLOAD_ENCRYPTION_KEY
@@ -135,7 +133,7 @@ services:
     name: max-tune
     runtime: node
     plan: free
-    buildCommand: env -u NODE_OPTIONS npm ci && env -u NODE_OPTIONS npm run build && npm prune --omit=dev
+    buildCommand: env -u NODE_OPTIONS npm ci && env -u NODE_OPTIONS npm run build && npm prune --omit=dev && (bash tools/provision-worker.sh || echo "[build] python provisioning skipped — Spotify/Amazon connect degraded")
     startCommand: npx next start -p $PORT
     healthCheckPath: /api/health
     envVars:
