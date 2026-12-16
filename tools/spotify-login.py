@@ -145,13 +145,14 @@ def interactive(label):
 
     redirect = 'http://%s:%d/login' % ('127.0.0.1', PORT)
     client_id = MercuryRequests.keymaster_client_id
+    # The OAuth class fires the url callback inside get_auth_url() itself — a
+    # manual call afterwards would open the browser twice.
     oauth = OAuth(client_id, redirect, on_url)
     print('Waiting for Spotify authorization (localhost:%d)...' % PORT, flush=True)
     # flow() = print url + wait for callback + exchange — but the built-in
     # exchange discards the refresh token, so replicate it with our own.
     auth_url = oauth.get_auth_url()
     verifier = oauth._OAuth__code_verifier
-    on_url(auth_url)
     oauth.run_callback_server()  # blocks until the redirect lands; sets the code internally
     code = oauth._OAuth__code
     if not code:
