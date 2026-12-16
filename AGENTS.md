@@ -536,7 +536,15 @@ embedded-art checks), admin auth, and the album-zip flow for every platform.
   fallback is considered - large-file decrypt stalls through the remote TCG
   wrapper are intermittent (the same track failed at the same fragment position
   twice, then a fresh job produced the full 69.6MB hi-res ALAC first-try).
-  Deterministic failures (region/entitlement/auth) must never retry.
+  Deterministic failures (region/entitlement/auth) must never retry. The error
+  taxonomy is regex-based for untyped errors, so wording matters: the Apple
+  region-exhaustion message once mentioned the "wrapper storefront", the bare
+  `/wrapper/` network heuristic in classifyDlError matched first, and the queue
+  retried a permanently-failing job 5 times over minutes before telling the
+  user. Strong region evidence (`storefront`, `region-lock`, `not available in`,
+  geo/market restriction) now classifies before every transport heuristic, and
+  region throw sites use structured `DownloadError('region', …)` — keep both
+  layers intact when touching error messages or the classifier.
 - Native Apple resolutions remain bounded inside each worker process, and are
   serialized across the fleet by atomic decryptor leases. Each decryptor service
   reports its own `WRAPPER_MAX_CONCURRENCY` (the Render native-lite service runs
