@@ -39,7 +39,7 @@ interface SignParams {
     presign?: boolean;
 }
 
-function signedRequest(p: SignParams): { url: string; headers: Record<string, string> } {
+export function signedRequest(p: SignParams): { url: string; headers: Record<string, string> } {
     const host = new URL(R2_ENDPOINT).host;
     const now = new Date();
     const amzDate = now.toISOString().replace(/[-:]/g, '').slice(0, 15) + 'Z';

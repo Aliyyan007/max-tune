@@ -64,6 +64,8 @@ function validateWrapperUrl(raw: unknown): { url?: string; error?: string } {
 //   push-complete            relay a verified completion push through web-held VAPID keys
 //   register-apple-wrapper   heartbeat/register one decryptor
 //   deregister-apple-wrapper graceful decryptor shutdown
+//   decryptor-session-push   store an encrypted decryptor session blob in R2
+//   decryptor-session-pull   retrieve an encrypted decryptor session blob
 export async function POST(request: NextRequest) {
     const ip = clientIp(request.headers);
     const rlKey = `fleet:${ip}`;
@@ -144,6 +146,29 @@ export async function POST(request: NextRequest) {
             };
             await cmd('HSET', 'applewrappers', checked.url, JSON.stringify(entry));
             return json({ success: true, data: { registered: true, url: checked.url, at: entry.at } });
+        }
+
+        // Encrypted decryptor-session relay. The standalone decryptor services
+        // hold no R2 credentials — they replicate their AES-GCM-encrypted Apple
+        // session snapshots through here so a Render redeploy never costs a
+        // re-login. Blobs are opaque ciphertext to this service; the plaintext
+        // key is derived from the fleet secret on the decryptor side.
+        if (action === 'decryptor-session-push' || action === 'decryptor-session-pull') {
+            const { validInstanceName, sessionBlobPut, sessionBlobGet } = await import('@/lib/decryptor-session-store');
+            const instance = validInstanceName(body?.instance);
+            if (!instance) return json({ success: false, error: 'valid instance name required (lowercase alphanumeric/dash)' }, 400);
+            if (action === 'decryptor-session-push') {
+                const b64 = String(body?.blob ?? '');
+                if (!/^[A-Za-z0-9+/=\s]+$/.test(b64) || b64.length > 12 * 1024 * 1024) {
+                    return json({ success: false, error: 'blob must be base64 within the size cap' }, 400);
+                }
+                const blob = Buffer.from(b64.replace(/\s+/g, ''), 'base64');
+                const stored = await sessionBlobPut(instance, blob);
+                return json({ success: true, data: { stored: true, instance, size: stored.size } });
+            }
+            const blob = await sessionBlobGet(instance);
+            if (!blob) return json({ success: false, error: `no session blob found for instance '${instance}'` }, 404);
+            return json({ success: true, data: { instance, blob: blob.toString('base64') } });
         }
 
         return json({ success: false, error: `unknown fleet action ${action}` }, 400);

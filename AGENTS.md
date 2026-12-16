@@ -211,32 +211,41 @@ embedded-art checks), admin auth, and the album-zip flow for every platform.
 - Public wrapper federation is gRPC-only (`wm.wol.moe`) — no public lite-HTTP
   endpoints exist; multi-region means a second local wrapper + account.
 
-### Hosting wrapper-lite / standalone decryptors (current)
+### Hosting standalone decryptors (current — native-lite era)
 
-The upstream wrapper API itself is unauthenticated, so production decryptors
-must run behind the MaxTune sidecar in `apple-decryptor/register.mjs`. The
-sidecar is both an authenticated reverse proxy and the fleet registration
-heartbeat. `apple-decryptor/setup.sh` provisions a Debian/GCP e2-micro VM with:
+Production decryptors are instances of the separate
+`apple-decryptor-max-tune` repo (native-lite edition): the AMDL-Web
+`native-lite` runtime (Apple's Android client libraries loaded in-process —
+no QEMU/VM/root) behind an authenticated reverse proxy, typically as its own
+Render web service. Architecture facts:
 
-- raw wrapper bound only to `127.0.0.1:12341` inside the host;
-- public authenticated proxy on `tcp:12340`;
-- a self-signed TLS certificate whose SHA-256 fingerprint is registered through
-  the authenticated `/api/fleet` control plane and pinned by workers;
-- `MAXTUNE_MAIN_URL` + a 32-byte (64 hex character) `FLEET_SHARED_KEY` /
-  `APPLE_DECRYPTOR_SHARED_KEY` — no Upstash or provider credentials on the VM;
-- conservative `WRAPPER_MAX_CONCURRENCY=1`, appropriate initial capacity for a
-  free/weak e2-micro. Increase only after measuring CPU/memory on a larger VM.
+- the wrapper-lite API stays bound to loopback inside the service; the public
+  surface is a Bearer-authenticated proxy. `/healthz` is open for Render/uptime
+  checks; `/status` is open but SANITIZED (regions/version only — the account
+  identity is stripped) so the unauthenticated probe in platform-health stays
+  truthful. Everything else requires `Authorization: Bearer <fleet secret>`.
+- TLS is Render-edge managed and publicly trusted — workers validate it with
+  normal CA verification (`lib/apple-wrapper-client.ts` skips pinning when the
+  registration carries no tlsFingerprint). No self-signed machinery.
+- **session relay**: decryptors hold no R2/Redis credentials — only the fleet
+  secret. They push/pull AES-256-GCM-encrypted session snapshots through
+  `/api/fleet` actions `decryptor-session-push`/`pull` (storage:
+  `lib/decryptor-session-store.ts`, R2 prefix `decryptor-session/` — outside
+  the artifact namespace, never LRU-evicted). The encryption key is derived
+  from the fleet secret decryptor-side; the relay only handles ciphertext.
+  Bootstrapping a fresh Apple login: run the decryptor repo's
+  `tools/bootstrap-session.mjs` locally — instances self-heal within one sync
+  cycle, no redeploy.
+- registrations are origin-only URLs (`https://<service>.onrender.com` — no
+  path) heartbeated every 45s; entries go stale after 120s. `maxConcurrency`
+  (default 3) is leased atomically per URL and aggregated into Apple lane
+  capacity. The scaling unit is one decryptor service per Apple ACCOUNT —
+  per-account abuse risk, not software throughput, is the real ceiling.
 
-Workers cannot pass custom auth headers or TLS pins through `amdl` directly.
-They therefore open a short-lived loopback proxy (`lib/apple-wrapper-client.ts`)
-that injects Bearer authentication and verifies the pinned certificate before
-forwarding to the remote decryptor. Static local unauthenticated wrappers remain
+Workers cannot pass custom auth headers through `amdl` directly. They open a
+short-lived loopback proxy (`lib/apple-wrapper-client.ts`) that injects Bearer
+authentication before forwarding. Static local unauthenticated wrappers remain
 a compatibility path, but registered fleet decryptors are the protected path.
-Firewall source restrictions are still recommended defense in depth.
-
-**Alternatives**: any always-on Linux box can run the same decryptor folder;
-a Windows machine can run `tools\wrapper\wrapper-lite-qemu.exe` locally for
-development (only while it is on).
 
 ## Upstream API architecture (per platform)
 
