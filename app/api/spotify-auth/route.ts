@@ -65,6 +65,9 @@ export async function POST(request: NextRequest) {
             const oauth = newest(/^spotify-oauth-.*\.json$/);
             if (session) await kvSet('session:spotify', fs.readFileSync(session, 'utf-8'));
             if (oauth) await kvSet('session:spotify-oauth', fs.readFileSync(oauth, 'utf-8'));
+            // Identity metadata for the admin sessions view — the username is
+            // known only at connect time, so persist it alongside the session.
+            await kvSet('session:spotify-meta', JSON.stringify({ user: data?.user ?? null, connectedAt: Date.now() }));
         } catch {}
         return Response.json({ success: true, data });
     } catch (e: any) {

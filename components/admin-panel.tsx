@@ -29,6 +29,19 @@ type TokenRow = {
     lastEntitlementError?: string | null;
 };
 
+type SessionsView = {
+    spotify: {
+        connected: boolean;
+        sources: string[];
+        user: string | null;
+        connectedAt: number | null;
+        identity: { name: string | null; product: 'premium' | 'free' | null; region: string | null } | null;
+        oauth: { hasRefreshToken: boolean; expiresAt: number | null } | null;
+    };
+    tidal: { connected: boolean; source: string | null };
+    amazon: { connected: boolean; sources: string[]; mobileLicenseMaterial: boolean };
+} | null;
+
 const PLATFORM_LABELS: Record<string, string> = {
     qobuz: 'Qobuz user auth token',
     deezer: 'Deezer ARL',
@@ -75,6 +88,7 @@ const AdminPanel = () => {
     const [stats, setStats] = useState<any>(null);
     const [fleet, setFleet] = useState<any>(null);
     const [platformHealth, setPlatformHealth] = useState<any>(null);
+    const [sessions, setSessions] = useState<SessionsView>(null);
     const [tokens, setTokens] = useState<Record<string, TokenRow[]>>({});
     const [reports, setReports] = useState<UserReport[]>([]);
     const [reportCounts, setReportCounts] = useState<{ open: number; resolved: number }>({ open: 0, resolved: 0 });
@@ -85,6 +99,7 @@ const AdminPanel = () => {
         const [data, healthRes] = await Promise.all([adminCall(pw, 'stats'), fetch('/api/platform-health').then((r) => r.json()).catch(() => null)]);
         setStats(data.stats);
         setFleet(data.fleet ?? null);
+        setSessions(data.sessions ?? null);
         setTokens(data.tokens ?? {});
         setReports(data.reports ?? []);
         setReportCounts(data.reportCounts ?? { open: 0, resolved: 0 });
@@ -355,6 +370,124 @@ const AdminPanel = () => {
                             </>
                         )}
                         <Separator />
+                        {/* ---- connected sessions ---- */}
+                        <section className='space-y-2'>
+                            <div className='flex items-center justify-between'>
+                                <p className='font-medium text-sm'>Connected sessions</p>
+                                <p className='text-[10px] text-muted-foreground'>real-audio account connections</p>
+                            </div>
+                            {sessions ? (
+                                <div className='space-y-1.5'>
+                                    {/* spotify */}
+                                    <div className='rounded-md border px-2 py-1.5'>
+                                        <div className='flex items-center gap-2'>
+                                            {sessions.spotify.connected ? <CheckCircle2Icon size={13} className='text-green-500 shrink-0' /> : <XCircleIcon size={13} className='text-muted-foreground/50 shrink-0' />}
+                                            <p className='text-xs font-medium'>Spotify</p>
+                                            {sessions.spotify.connected && sessions.spotify.identity?.product && (
+                                                <span
+                                                    className={cn(
+                                                        'rounded border px-1 py-0.5 text-[9px]',
+                                                        sessions.spotify.identity.product === 'premium' ? 'border-green-600/40 text-green-600' : 'border-amber-600/40 text-amber-600'
+                                                    )}
+                                                >
+                                                    {sessions.spotify.identity.product}
+                                                </span>
+                                            )}
+                                            {sessions.spotify.connected && sessions.spotify.identity?.region && (
+                                                <span className='rounded border px-1 py-0.5 text-[9px] text-muted-foreground'>region {sessions.spotify.identity.region}</span>
+                                            )}
+                                            {sessions.spotify.connected && (
+                                                <Button
+                                                    variant='ghost'
+                                                    size='icon'
+                                                    className='ml-auto h-6 w-6 shrink-0 text-destructive'
+                                                    title='Disconnect Spotify session everywhere'
+                                                    onClick={() => {
+                                                        if (window.confirm('Disconnect the Spotify session? Spotify downloads stop until a new account is connected.'))
+                                                            mutate(() => adminCall(authed!, 'disconnect-session', { platform: 'spotify' }));
+                                                    }}
+                                                >
+                                                    <Trash2Icon size={12} />
+                                                </Button>
+                                            )}
+                                        </div>
+                                        <p className='mt-0.5 text-[10px] text-muted-foreground truncate'>
+                                            {sessions.spotify.connected ? (
+                                                <>
+                                                    {sessions.spotify.identity?.name ?? sessions.spotify.user ?? 'session present — identity probe pending'}
+                                                    {sessions.spotify.connectedAt ? ` · connected ${ago(sessions.spotify.connectedAt)}` : ''}
+                                                    {' · '}via {sessions.spotify.sources.join('+') || 'unknown'}
+                                                    {sessions.spotify.oauth?.hasRefreshToken ? ' · auto-refresh' : sessions.spotify.oauth ? ' · no refresh token — expires' : ''}
+                                                </>
+                                            ) : (
+                                                'no session — connect one below for real audio'
+                                            )}
+                                        </p>
+                                    </div>
+                                    {/* tidal */}
+                                    <div className='rounded-md border px-2 py-1.5'>
+                                        <div className='flex items-center gap-2'>
+                                            {sessions.tidal.connected ? <CheckCircle2Icon size={13} className='text-green-500 shrink-0' /> : <XCircleIcon size={13} className='text-muted-foreground/50 shrink-0' />}
+                                            <p className='text-xs font-medium'>Tidal</p>
+                                            {sessions.tidal.connected && <span className='rounded border px-1 py-0.5 text-[9px] text-muted-foreground'>{sessions.tidal.source ?? 'unknown'}</span>}
+                                            {sessions.tidal.connected && (
+                                                <Button
+                                                    variant='ghost'
+                                                    size='icon'
+                                                    className='ml-auto h-6 w-6 shrink-0 text-destructive'
+                                                    title='Disconnect Tidal session everywhere'
+                                                    onClick={() => {
+                                                        if (window.confirm('Disconnect the Tidal session? Tidal downloads fall back to pool/env tokens.'))
+                                                            mutate(() => adminCall(authed!, 'disconnect-session', { platform: 'tidal' }));
+                                                    }}
+                                                >
+                                                    <Trash2Icon size={12} />
+                                                </Button>
+                                            )}
+                                        </div>
+                                        <p className='mt-0.5 text-[10px] text-muted-foreground truncate'>
+                                            {sessions.tidal.connected ? 'refresh token present · access tokens auto-refresh' : 'no paired device session — connect one below'}
+                                        </p>
+                                    </div>
+                                    {/* amazon */}
+                                    <div className='rounded-md border px-2 py-1.5'>
+                                        <div className='flex items-center gap-2'>
+                                            {sessions.amazon.connected ? <CheckCircle2Icon size={13} className='text-green-500 shrink-0' /> : <XCircleIcon size={13} className='text-muted-foreground/50 shrink-0' />}
+                                            <p className='text-xs font-medium'>Amazon</p>
+                                            {sessions.amazon.connected &&
+                                                (sessions.amazon.mobileLicenseMaterial ? (
+                                                    <span className='rounded border border-green-600/40 px-1 py-0.5 text-[9px] text-green-600'>full-audio capable</span>
+                                                ) : (
+                                                    <span className='rounded border border-amber-600/40 px-1 py-0.5 text-[9px] text-amber-600'>cookies only — no license material</span>
+                                                ))}
+                                            {sessions.amazon.connected && (
+                                                <Button
+                                                    variant='ghost'
+                                                    size='icon'
+                                                    className='ml-auto h-6 w-6 shrink-0 text-destructive'
+                                                    title='Remove the imported Amazon session everywhere'
+                                                    onClick={() => {
+                                                        if (window.confirm('Remove the imported Amazon session? Amazon downloads stop until a new session is imported.'))
+                                                            mutate(() => adminCall(authed!, 'disconnect-session', { platform: 'amazon' }));
+                                                    }}
+                                                >
+                                                    <Trash2Icon size={12} />
+                                                </Button>
+                                            )}
+                                        </div>
+                                        <p className='mt-0.5 text-[10px] text-muted-foreground truncate'>
+                                            {sessions.amazon.connected ? `session present · via ${sessions.amazon.sources.join('+') || 'unknown'}` : 'no session imported'}
+                                        </p>
+                                    </div>
+                                </div>
+                            ) : (
+                                <p className='text-[10px] text-muted-foreground'>Session state unavailable — refresh.</p>
+                            )}
+                            <p className='text-[10px] text-muted-foreground'>
+                                Sessions provided by host env vars cannot be removed here — delete the env var in your host config. Disconnect propagates to workers automatically within their config-sync interval.
+                            </p>
+                        </section>
+                        <Separator />
                         {/* ---- token pools ---- */}
                         {PLATFORM_ORDER.map((plat) => {
                             const list = tokens[plat] ?? [];
@@ -458,7 +591,7 @@ const AdminPanel = () => {
                         <Separator />
                         <div className='space-y-2'>
                             <p className='font-medium text-sm'>Connect a Spotify account (real audio)</p>
-                            <SpotifyConnect password={authed!} />
+                            <SpotifyConnect password={authed!} onConnected={() => authed && refresh(authed)} />
                             <p className='text-[10px] text-muted-foreground'>
                                 Generate a link → owner signs in → their browser lands on a dead 127.0.0.1 page → paste that full URL back here.
                             </p>
@@ -466,7 +599,7 @@ const AdminPanel = () => {
                         <Separator />
                         <div className='space-y-2'>
                             <p className='font-medium text-sm'>Connect a Tidal account</p>
-                            <TidalConnect password={authed!} />
+                            <TidalConnect password={authed!} onConnected={() => authed && refresh(authed)} />
                             <p className='text-[10px] text-muted-foreground'>
                                 One-time pairing — click Connect, type the code at link.tidal.com while logged in. Access tokens
                                 auto-refresh forever after that (Tidal free accounts get the platform&apos;s preview tier).
@@ -510,7 +643,7 @@ const AdminPanel = () => {
     );
 };
 
-const TidalConnect = ({ password }: { password: string }) => {
+const TidalConnect = ({ password, onConnected }: { password: string; onConnected?: () => void }) => {
     const [state, setState] = useState<'idle' | 'starting' | 'waiting' | 'done' | 'error'>('idle');
     const [code, setCode] = useState('');
     const [url, setUrl] = useState('');
@@ -531,6 +664,7 @@ const TidalConnect = ({ password }: { password: string }) => {
                 stop();
                 setState('done');
                 setMessage('Connected — Tidal tokens auto-refresh from now on');
+                onConnected?.();
                 setCode('');
                 return;
             }
@@ -656,7 +790,7 @@ const TidalRefreshSetting = ({ onSave }: { onSave: (v: string) => void }) => {
     );
 };
 
-const SpotifyConnect = ({ password }: { password: string }) => {
+const SpotifyConnect = ({ password, onConnected }: { password: string; onConnected?: () => void }) => {
     const [authUrl, setAuthUrl] = useState('');
     const [redirectUrl, setRedirectUrl] = useState('');
     const [status, setStatus] = useState<'idle' | 'loading' | 'done' | 'error'>('idle');
@@ -687,6 +821,7 @@ const SpotifyConnect = ({ password }: { password: string }) => {
             setStatus('done');
             setMessage(`Connected as ${json.data.user ?? 'spotify user'} — real audio enabled`);
             setRedirectUrl('');
+            onConnected?.();
         } catch (e: any) {
             setMessage(e?.message ?? 'failed');
             setStatus('error');

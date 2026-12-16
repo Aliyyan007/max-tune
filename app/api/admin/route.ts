@@ -77,9 +77,10 @@ export async function POST(request: NextRequest) {
                     listUserReports(80).catch(() => [])
                 ]);
                 const baseStats = admin.stats(jobStats());
-                const [sharedSiteNote, sharedDefaultTheme] = await Promise.all([
+                const [sharedSiteNote, sharedDefaultTheme, sessions] = await Promise.all([
                     getSettingShared('siteNote').catch(() => undefined),
-                    getSettingShared('defaultTheme').catch(() => undefined)
+                    getSettingShared('defaultTheme').catch(() => undefined),
+                    import('@/lib/session-info').then((m) => m.sessionOverview()).catch(() => null)
                 ]);
                 data = {
                     stats: {
@@ -91,6 +92,7 @@ export async function POST(request: NextRequest) {
                         }
                     },
                     tokens: admin.list(),
+                    sessions,
                     reports,
                     reportCounts: {
                         open: reports.filter((report) => report.status === 'open').length,
@@ -126,6 +128,13 @@ export async function POST(request: NextRequest) {
                 if (!key || value === undefined) throw new Error('key + value required');
                 data = admin.setSetting(String(key), String(value));
                 break;
+            case 'disconnect-session': {
+                const plat = String(body?.platform ?? platform ?? '');
+                if (!['spotify', 'tidal', 'amazon'].includes(plat)) throw new Error('platform must be spotify, tidal or amazon');
+                const { disconnectSession } = await import('@/lib/session-info');
+                data = await disconnectSession(plat as 'spotify' | 'tidal' | 'amazon');
+                break;
+            }
             case 'tidal-connect-start': {
                 const { tidalDeviceStart } = await import('@/lib/platforms/tidal');
                 data = await tidalDeviceStart();

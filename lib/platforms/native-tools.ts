@@ -219,12 +219,26 @@ export async function hydrateSessionsFromRedis(force = false): Promise<void> {
     if (!force && Date.now() - sessionsHydratedAt < 30_000) return;
     sessionsHydratedAt = Date.now();
     try {
-        const { kvGet } = await import('../queue');
         const dir = path.join(process.cwd(), 'data');
+        const { kvGet, queueEnabled } = await import('../queue');
+        const redisAuthoritative = queueEnabled();
         const writeIfChanged = async (name: string, key: string) => {
             const p = path.join(dir, name);
             const v = await kvGet(key);
-            if (!v) return;
+            if (!v) {
+                // Redis is authoritative in queue mode: when the shared key is
+                // gone (admin disconnect), the materialized copy must die too —
+                // otherwise the file zombie-feeds downloads long after the
+                // session was disconnected. `spotify-redis.json` is only ever
+                // written by this hydration path, so removal is provenance-safe.
+                // In non-queue mode kvGet is null by definition — files rule there.
+                if (redisAuthoritative) {
+                    try {
+                        if (fs.existsSync(p)) fs.rmSync(p, { force: true });
+                    } catch {}
+                }
+                return;
+            }
             if (fs.existsSync(p) && fs.readFileSync(p, 'utf-8') === v) return;
             fs.mkdirSync(dir, { recursive: true });
             fs.writeFileSync(p, v, { mode: 0o600 });
