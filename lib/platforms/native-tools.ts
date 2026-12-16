@@ -691,8 +691,12 @@ export async function downloadAppleNative(
     quality: 'alac-hi' | 'alac' | 'aac',
     tokens: { appleMediaToken?: string; appleWrapper?: string; isrc?: string; title?: string; artist?: string; signal?: AbortSignal; onProgress?: (bytes: number) => void; jobId?: string }
 ): Promise<NativeResult> {
-    const mediaToken = tokens.appleMediaToken || pickToken('apple') || process.env.APPLE_MEDIA_USER_TOKEN;
-    if (!mediaToken) throw new Error('Apple Music requires a media-user-token — configure one in the admin panel');
+    // Media-token resolution is deferred until wrapper health is known:
+    // explicit job/pool tokens win, then a fresh token served live by the
+    // decryptor fleet (wrapper sessions rotate tokens continuously, so what
+    // /token answers right now is always fresher than a copied snapshot),
+    // then the static env copy as last-resort fallback.
+    const configuredMediaToken = tokens.appleMediaToken || pickToken('apple') || undefined;
     // Windows dev uses amdl.exe; Render/Linux workers carry the ELF build as bin/amdl
     const amdl = [path.join(process.cwd(), 'bin', 'amdl.exe'), path.join(process.cwd(), 'bin', 'amdl')].find((p) => fs.existsSync(p));
     if (!amdl) throw new Error('bin/amdl[.exe] missing');
@@ -772,6 +776,26 @@ export async function downloadAppleNative(
         const bb = busyUrls.has(b.url) ? 1 : 0;
         return ab - bb || wrappers.indexOf(a) - wrappers.indexOf(b);
     });
+
+    // Fresh media token straight from the fleet: one bounded best-effort fetch
+    // from the first responsive healthy wrapper. Only attempted when no
+    // explicit operator token exists — deliberate configuration always wins;
+    // a failed fetch never breaks the download.
+    let freshWrapperToken: string | undefined;
+    if (!configuredMediaToken) {
+        for (const w of byLoadOrder.slice(0, 2)) {
+            try {
+                const t = await fetchWrapperJson(w, '/token', 10000);
+                const tok = t.json?.data?.music_token;
+                if (typeof tok === 'string' && tok.length > 40) {
+                    freshWrapperToken = tok;
+                    break;
+                }
+            } catch {}
+        }
+    }
+    const mediaToken = configuredMediaToken || freshWrapperToken || process.env.APPLE_MEDIA_USER_TOKEN;
+    if (!mediaToken) throw new Error('Apple Music requires a media-user-token — configure one in the admin panel or register a decryptor');
 
     // Probe serveability. The probe itself is lightweight; the heavyweight
     // decryption slot is leased atomically after candidates are known.
