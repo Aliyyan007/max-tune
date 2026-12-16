@@ -147,6 +147,12 @@ export { DownloadError, type DownloadErrorKind };
 const RE_REGION = /region.?lock|storefront|not available in|geo.?loc|geo.?block|WrongGeolocation|market.?restrict|restrictions?|no stream URL|did not return a track token|not streamable|unavailable|Cannot get alternative|no playable stream|no usable.*stream/i;
 const RE_ENTITLE = /eligible|entitle|premium.?required|subscription|tier|license|expired|session|access token|no usable|unauthor|401|403|token|credential|BadCredentials|not connected/i;
 const RE_PREVIEW = /preview|sample/i;
+// Strong region evidence is a deterministic provider answer: it must outrank
+// every transport heuristic. The Apple region-exhaustion error mentions the
+// "wrapper storefront" — the bare /wrapper/ network test below otherwise
+// misclassified it as transient, and the queue retried a permanently-failing
+// job 5 times over minutes before the user was told.
+const RE_REGION_STRONG = /region.?lock|storefront|not available in|geo.?loc|geo.?block|WrongGeolocation|market.?restr/i;
 
 export function classifyDlError(e: any): DownloadErrorKind {
     if (e instanceof DownloadError) return e.kind;
@@ -154,6 +160,7 @@ export function classifyDlError(e: any): DownloadErrorKind {
     const msg = `${e?.message ?? ''} ${e?.kind ?? ''}`;
     if (/account.*(leased|cooling down)|capacity/i.test(msg) && /placed back in the queue|currently leased/i.test(msg)) return 'capacity';
     if (e instanceof FormatMismatchError) return 'tool';
+    if (RE_REGION_STRONG.test(msg)) return 'region';
     // Wrapper-connectivity failures are transient infrastructure — never
     // entitlement, never preview-eligible. amdl's "Failed to get token" means
     // the lite-server is unreachable, not that the account lacks rights.

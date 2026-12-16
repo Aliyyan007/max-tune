@@ -13,6 +13,7 @@ import { probeAudioStreamInfo, appleQualityLabel, type AudioStreamInfo } from '@
 import { tryAcquireWrapperLease, type WrapperLease } from '@/lib/apple-wrapper-registry';
 import { fetchWrapperJson, openWrapperProxy, type AppleWrapperEndpoint, type WrapperProxyHandle } from '@/lib/apple-wrapper-client';
 import { AccountCapacityError, accountCapacityPollMs } from '@/lib/account-scheduler';
+import { DownloadError } from '@/lib/platforms/types';
 
 export type NativeResult = { file: string; size: number; format: string; media?: AudioStreamInfo };
 
@@ -808,12 +809,14 @@ export async function downloadAppleNative(
     if (!mediaToken) throw new Error('Apple Music requires a media-user-token — configure one in the admin panel or register a decryptor');
 
     // Probe serveability. The probe itself is lightweight; the heavyweight
-    // decryption slot is leased atomically after candidates are known.
+    // decryption slot is leased atomically after candidates are known. A healthy
+    // decryptor answers in 1-2s — the timeout exists for hung connections, so
+    // it stays well clear of the per-job latency budget.
     const probeWrapperFor = async (id: string): Promise<{ serving: Wrapper[]; inconclusive: Wrapper[]; definitiveNo: number }> => {
         const results = await Promise.all(
             byLoadOrder.map(async (w) => {
                 try {
-                    const probe = await fetchWrapperJson(w, `/m3u8?adamId=${encodeURIComponent(id)}`, 25000);
+                    const probe = await fetchWrapperJson(w, `/m3u8?adamId=${encodeURIComponent(id)}`, 12000);
                     return { w, ok: probe.json?.code === 0, inconclusive: !probe.json };
                 } catch {
                     return { w, ok: false, inconclusive: true };
@@ -876,53 +879,65 @@ export async function downloadAppleNative(
             jwt = await appleDevToken();
         } catch {}
 
-        // 1) Official equivalents API (best match per target storefront)
-        if (jwt) {
-            for (const sf of searchStorefronts) {
-                for (const restrict of ['', 'explicit']) {
+        // Every lookup below is independent — fire them all in parallel. The
+        // serial original put 8+ network round-trips on the critical path of
+        // what is usually a deterministic "no", multiplying the time until the
+        // user is told a track is region-locked. Results are still processed in
+        // the original priority order: equivalents → ISRC → title search.
+        const isrc = tokens.isrc?.trim();
+        const q = [tokens.title, tokens.artist].filter(Boolean).join(' ');
+        const equivKeys: { sf: string; restrict: string }[] = [];
+        if (jwt) for (const sf of searchStorefronts) for (const restrict of ['', 'explicit']) equivKeys.push({ sf, restrict });
+        const [equivResults, isrcResults, itunesResults] = await Promise.all([
+            Promise.all(
+                equivKeys.map(({ sf, restrict }) => {
                     const qs = new URLSearchParams({ 'filter[equivalents]': seedId });
                     if (restrict) qs.set('restrict', restrict);
-                    const res = await fetch(`https://amp-api.music.apple.com/v1/catalog/${sf}/songs?${qs}`, {
+                    return fetch(`https://amp-api.music.apple.com/v1/catalog/${sf}/songs?${qs}`, {
                         headers: { Authorization: `Bearer ${jwt}`, 'Media-User-Token': mediaToken, Origin: 'https://music.apple.com' },
                         signal: AbortSignal.timeout(10000)
-                    }).catch(() => null);
-                    const j = await res?.json().catch(() => null);
-                    for (const s of j?.data ?? []) {
-                        push(s?.id);
-                        for (const e of s?.relationships?.equivalents?.data ?? []) push(e?.id);
-                    }
-                }
+                    })
+                        .then((res) => res.json().catch(() => null))
+                        .catch(() => null);
+                })
+            ),
+            Promise.all(
+                (jwt && isrc ? searchStorefronts : []).map((sf) =>
+                    fetch(`https://api.music.apple.com/v1/catalog/${sf}/songs?filter[isrc]=${encodeURIComponent(isrc!)}`, {
+                        headers: { Authorization: `Bearer ${jwt}`, Origin: 'https://music.apple.com' },
+                        signal: AbortSignal.timeout(10000)
+                    })
+                        .then((res) => res.json().catch(() => null))
+                        .catch(() => null)
+                )
+            ),
+            Promise.all((tokens.title || tokens.artist ? searchStorefronts : []).map((sf) => itunesSearch(q, sf)))
+        ]);
+
+        // 1) Official equivalents API (best match per target storefront)
+        for (const j of equivResults) {
+            for (const s of j?.data ?? []) {
+                push(s?.id);
+                for (const e of s?.relationships?.equivalents?.data ?? []) push(e?.id);
             }
         }
 
         // 2) Catalog ISRC filter — one ISRC → every edition in that storefront
-        const isrc = tokens.isrc?.trim();
-        if (jwt && isrc) {
-            for (const sf of searchStorefronts) {
-                const res = await fetch(`https://api.music.apple.com/v1/catalog/${sf}/songs?filter[isrc]=${encodeURIComponent(isrc)}`, {
-                    headers: { Authorization: `Bearer ${jwt}`, Origin: 'https://music.apple.com' },
-                    signal: AbortSignal.timeout(10000)
-                }).catch(() => null);
-                const j = await res?.json().catch(() => null);
-                for (const s of j?.data ?? []) push(s?.id);
-                for (const hit of j?.meta?.filters?.isrc?.[isrc] ?? []) push(hit?.id);
-            }
+        for (const j of isrcResults) {
+            for (const s of j?.data ?? []) push(s?.id);
+            for (const hit of j?.meta?.filters?.isrc?.[isrc!] ?? []) push(hit?.id);
         }
 
         // 3) Title+artist search in wrapper storefronts (strict title match)
-        if (tokens.title || tokens.artist) {
-            const q = [tokens.title, tokens.artist].filter(Boolean).join(' ');
-            const wantTitle = (tokens.title ?? '').trim().toLowerCase();
-            const wantArtist = (tokens.artist ?? '').split(/[,&]/)[0].trim().toLowerCase();
-            for (const sf of searchStorefronts) {
-                const byName = await itunesSearch(q, sf);
-                for (const t of byName?.results ?? []) {
-                    const name = (t.trackName ?? '').trim().toLowerCase();
-                    const artist = (t.artistName ?? '').toLowerCase();
-                    const titleOk = !wantTitle || name === wantTitle;
-                    const artistOk = !wantArtist || artist.includes(wantArtist);
-                    if (titleOk && artistOk) push(t.trackId);
-                }
+        const wantTitle = (tokens.title ?? '').trim().toLowerCase();
+        const wantArtist = (tokens.artist ?? '').split(/[,&]/)[0].trim().toLowerCase();
+        for (const byName of itunesResults) {
+            for (const t of byName?.results ?? []) {
+                const name = (t.trackName ?? '').trim().toLowerCase();
+                const artist = (t.artistName ?? '').toLowerCase();
+                const titleOk = !wantTitle || name === wantTitle;
+                const artistOk = !wantArtist || artist.includes(wantArtist);
+                if (titleOk && artistOk) push(t.trackId);
             }
         }
         return ordered;
@@ -934,18 +949,28 @@ export async function downloadAppleNative(
     let probe = await probeWrapperFor(useId);
     if (!probe.serving.length) {
         const candidates = await collectRegionCandidates(useId);
-        for (const cid of candidates) {
-            const remapped = await probeWrapperFor(cid);
-            if (remapped.serving.length) {
-                useId = cid;
-                probe = remapped;
-                break;
+        // Probe candidates in parallel chunks rather than one at a time: region
+        // exhaustion is the common case, and serial probing multiplied the wait
+        // by the candidate count. Priority order is preserved — the first
+        // serveable candidate in list order wins within the first chunk that
+        // yields one. Beyond 8 candidates the marginal hit rate is noise.
+        const capped = candidates.slice(0, 8);
+        for (let i = 0; i < capped.length && !probe.serving.length; i += 4) {
+            const chunk = capped.slice(i, i + 4);
+            const results = await Promise.all(chunk.map((cid) => probeWrapperFor(cid)));
+            const hitIndex = results.findIndex((r) => r.serving.length);
+            if (hitIndex >= 0) {
+                useId = chunk[hitIndex];
+                probe = results[hitIndex];
             }
         }
         if (!probe.serving.length && !probe.inconclusive.length) {
             cleanupWork();
-            throw new Error(
-                `track not available in the wrapper storefront (${wrapperStorefronts.join(',') || storefront}) — region-locked or removed from Apple Music`
+            // Structured kind: this answer is deterministic — it must never be
+            // regex-misclassified into a retriable transport failure.
+            throw new DownloadError(
+                'region',
+                `track not available in the connected Apple Music account storefront (${wrapperStorefronts.join(',') || storefront}) — region-locked or removed from Apple Music`
             );
         }
     }
