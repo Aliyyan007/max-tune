@@ -39,5 +39,16 @@ PIP=.venv-worker/bin/pip
   "PyOgg==0.6.14a1" "PyYAML==6.0.3" "Unidecode==1.4.0" \
   "pycryptodomex==3.24.0" "defusedxml==0.7.1"
 
-.venv-worker/bin/python -c "import librespot" && echo "[provision] librespot ok"
-.venv-worker/bin/python -c "import pywidevine" && echo "[provision] pywidevine ok"
+# Verification must mirror runtime reality: the TypeScript spawns always set
+# PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python (pure-python protobuf accepts
+# librespot's old generated descriptors alongside pywidevine's protobuf 6.x).
+# Test with the same env — and test it for real: a bare `cmd && echo` chain is
+# exempt from `set -e`, so a failing import would pass silently otherwise.
+for mod in librespot pywidevine; do
+  if PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python .venv-worker/bin/python -c "import $mod" 2>/dev/null; then
+    echo "[provision] $mod ok"
+  else
+    echo "[provision] ERROR: $mod import failed with the runtime protobuf workaround — native Spotify/Amazon tooling will not run" >&2
+    exit 1
+  fi
+done
