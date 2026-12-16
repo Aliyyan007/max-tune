@@ -145,8 +145,42 @@ const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 // the pure-python impl accepts both generations.
 export const PY_ENV = { PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION: 'python' };
 // Docker images install the tools into their own venv (dependency conflicts) —
-// NATIVE_PYTHON points at it; falls back to system python.
-export const PY_BIN = process.env.NATIVE_PYTHON || 'python';
+// NATIVE_PYTHON points at it; falls back to system python. The env var is
+// validated against the filesystem: operators share env files between Windows
+// dev and Linux production, and a stale Windows venv path copied into the
+// shared env otherwise overrides the image's correct baked-in value, killing
+// every python spawn with ENOENT (observed: Spotify OAuth connect failing in
+// production while local dev worked).
+function resolvePythonBin(): string {
+    const envValue = process.env.NATIVE_PYTHON?.trim();
+    const isBareName = (p: string) => !/[\\/]/.test(p) && !/^[a-zA-Z]:/.test(p);
+    const usable = (p: string | undefined): p is string => {
+        if (!p) return false;
+        if (isBareName(p)) return true; // PATH lookup — can't preflight, trust it
+        try {
+            return fs.existsSync(p);
+        } catch {
+            return false;
+        }
+    };
+    if (usable(envValue)) return envValue!;
+    if (envValue) console.warn(`[native-tools] NATIVE_PYTHON=${envValue} does not exist here — falling back to probing`);
+    const candidates = [
+        '/app/.venv-worker/bin/python', // Docker/Render baked-in venv
+        '.venv-worker/bin/python', // local linux venv
+        '.venv-worker/Scripts/python.exe', // local Windows venv
+        'python3',
+        'python'
+    ];
+    for (const candidate of candidates) {
+        if (usable(candidate)) {
+            if (candidate !== envValue) console.warn(`[native-tools] using python: ${candidate}`);
+            return candidate;
+        }
+    }
+    return 'python';
+}
+export const PY_BIN = resolvePythonBin();
 
 // data/ is gitignored/dockerignored — hosted deployments ship credentials as env
 // vars instead. Materialize them into data/ once so every tool sees real files.
