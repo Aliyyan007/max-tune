@@ -35,11 +35,25 @@ type SessionsView = {
         sources: string[];
         user: string | null;
         connectedAt: number | null;
+        username: string | null;
         identity: { name: string | null; product: 'premium' | 'free' | null; region: string | null } | null;
+        identityError: string | null;
         oauth: { hasRefreshToken: boolean; expiresAt: number | null } | null;
     };
-    tidal: { connected: boolean; source: string | null };
-    amazon: { connected: boolean; sources: string[]; mobileLicenseMaterial: boolean };
+    tidal: {
+        connected: boolean;
+        source: string | null;
+        identity: { userId: number | null; countryCode: string | null; tier: 'premium' | 'free' | null; tierLabel: string | null; highestSoundQuality: string | null } | null;
+        identityError: string | null;
+    };
+    amazon: {
+        connected: boolean;
+        sources: string[];
+        mobileLicenseMaterial: boolean;
+        customer: { name: string | null; givenName: string | null; countryCode: string | null; marketplace: string | null; locale: string | null } | null;
+        lastRefreshedAt: number | null;
+        tokenExpiresAt: number | null;
+    };
 } | null;
 
 const PLATFORM_LABELS: Record<string, string> = {
@@ -77,6 +91,15 @@ const ago = (ts?: number) => {
     if (s < 60) return `${s}s ago`;
     if (s < 3600) return `${Math.round(s / 60)}m ago`;
     return `${Math.round(s / 3600)}h ago`;
+};
+
+const until = (ts?: number | null) => {
+    if (!ts) return '—';
+    const s = Math.round((ts - Date.now()) / 1000);
+    if (s <= 0) return 'expired';
+    if (s < 3600) return `in ${Math.max(1, Math.round(s / 60))}m`;
+    if (s < 86400) return `in ${Math.round(s / 3600)}h`;
+    return `in ${Math.round(s / 86400)}d`;
 };
 
 const AdminPanel = () => {
@@ -386,7 +409,7 @@ const AdminPanel = () => {
                                             {sessions.spotify.connected && sessions.spotify.identity?.product && (
                                                 <span
                                                     className={cn(
-                                                        'rounded border px-1 py-0.5 text-[9px]',
+                                                        'rounded border px-1 py-0.5 text-[9px] font-semibold',
                                                         sessions.spotify.identity.product === 'premium' ? 'border-green-600/40 text-green-600' : 'border-amber-600/40 text-amber-600'
                                                     )}
                                                 >
@@ -395,6 +418,11 @@ const AdminPanel = () => {
                                             )}
                                             {sessions.spotify.connected && sessions.spotify.identity?.region && (
                                                 <span className='rounded border px-1 py-0.5 text-[9px] text-muted-foreground'>region {sessions.spotify.identity.region}</span>
+                                            )}
+                                            {sessions.spotify.connected && sessions.spotify.oauth && (
+                                                <span className={cn('rounded border px-1 py-0.5 text-[9px]', sessions.spotify.oauth.hasRefreshToken ? 'text-muted-foreground' : 'border-amber-600/40 text-amber-600')}>
+                                                    {sessions.spotify.oauth.hasRefreshToken ? 'auto-refresh' : 'no refresh token'}
+                                                </span>
                                             )}
                                             {sessions.spotify.connected && (
                                                 <Button
@@ -411,25 +439,42 @@ const AdminPanel = () => {
                                                 </Button>
                                             )}
                                         </div>
-                                        <p className='mt-0.5 text-[10px] text-muted-foreground truncate'>
-                                            {sessions.spotify.connected ? (
-                                                <>
-                                                    {sessions.spotify.identity?.name ?? sessions.spotify.user ?? 'session present — identity probe pending'}
-                                                    {sessions.spotify.connectedAt ? ` · connected ${ago(sessions.spotify.connectedAt)}` : ''}
-                                                    {' · '}via {sessions.spotify.sources.join('+') || 'unknown'}
-                                                    {sessions.spotify.oauth?.hasRefreshToken ? ' · auto-refresh' : sessions.spotify.oauth ? ' · no refresh token — expires' : ''}
-                                                </>
-                                            ) : (
-                                                'no session — connect one below for real audio'
-                                            )}
-                                        </p>
+                                        {sessions.spotify.connected ? (
+                                            <div className='mt-1 space-y-0.5'>
+                                                <p className='text-[11px] font-medium text-foreground/90 truncate'>
+                                                    {sessions.spotify.identity?.name ?? sessions.spotify.user ?? 'Spotify account'}
+                                                    {sessions.spotify.username && sessions.spotify.username !== sessions.spotify.identity?.name && (
+                                                        <span className='ml-1.5 font-mono text-[9px] font-normal text-muted-foreground'>{sessions.spotify.username}</span>
+                                                    )}
+                                                </p>
+                                                <p className='text-[10px] text-muted-foreground truncate'>
+                                                    {sessions.spotify.connectedAt ? `connected ${ago(sessions.spotify.connectedAt)} · ` : ''}via {sessions.spotify.sources.join('+') || 'unknown'}
+                                                    {!sessions.spotify.identity && !sessions.spotify.identityError ? ' · probing account details…' : ''}
+                                                </p>
+                                                {sessions.spotify.identityError && !sessions.spotify.identity && (
+                                                    <p className='text-[10px] text-amber-600 dark:text-amber-400 truncate'>⚠ {sessions.spotify.identityError}</p>
+                                                )}
+                                            </div>
+                                        ) : (
+                                            <p className='mt-0.5 text-[10px] text-muted-foreground'>no session — connect one below for real audio</p>
+                                        )}
                                     </div>
                                     {/* tidal */}
                                     <div className='rounded-md border px-2 py-1.5'>
                                         <div className='flex items-center gap-2'>
                                             {sessions.tidal.connected ? <CheckCircle2Icon size={13} className='text-green-500 shrink-0' /> : <XCircleIcon size={13} className='text-muted-foreground/50 shrink-0' />}
                                             <p className='text-xs font-medium'>Tidal</p>
-                                            {sessions.tidal.connected && <span className='rounded border px-1 py-0.5 text-[9px] text-muted-foreground'>{sessions.tidal.source ?? 'unknown'}</span>}
+                                            {sessions.tidal.connected && sessions.tidal.identity?.tier && (
+                                                <span className={cn('rounded border px-1 py-0.5 text-[9px] font-semibold', sessions.tidal.identity.tier === 'premium' ? 'border-green-600/40 text-green-600' : 'border-amber-600/40 text-amber-600')}>
+                                                    {sessions.tidal.identity.tier}
+                                                </span>
+                                            )}
+                                            {sessions.tidal.connected && sessions.tidal.identity?.highestSoundQuality && (
+                                                <span className='rounded border px-1 py-0.5 text-[9px] text-muted-foreground'>{sessions.tidal.identity.highestSoundQuality}</span>
+                                            )}
+                                            {sessions.tidal.connected && sessions.tidal.identity?.countryCode && (
+                                                <span className='rounded border px-1 py-0.5 text-[9px] text-muted-foreground'>region {sessions.tidal.identity.countryCode}</span>
+                                            )}
                                             {sessions.tidal.connected && (
                                                 <Button
                                                     variant='ghost'
@@ -445,9 +490,23 @@ const AdminPanel = () => {
                                                 </Button>
                                             )}
                                         </div>
-                                        <p className='mt-0.5 text-[10px] text-muted-foreground truncate'>
-                                            {sessions.tidal.connected ? 'refresh token present · access tokens auto-refresh' : 'no paired device session — connect one below'}
-                                        </p>
+                                        {sessions.tidal.connected ? (
+                                            <div className='mt-1 space-y-0.5'>
+                                                <p className='text-[11px] font-medium text-foreground/90 truncate'>
+                                                    {sessions.tidal.identity?.userId ? `Tidal user ${sessions.tidal.identity.userId}` : 'Tidal account'}
+                                                    {sessions.tidal.identity?.tierLabel && <span className='ml-1.5 text-[9px] font-normal text-muted-foreground'>{sessions.tidal.identity.tierLabel}</span>}
+                                                </p>
+                                                <p className='text-[10px] text-muted-foreground truncate'>
+                                                    paired via {sessions.tidal.source ?? 'unknown'} · access tokens auto-refresh
+                                                    {!sessions.tidal.identity && !sessions.tidal.identityError ? ' · probing account details…' : ''}
+                                                </p>
+                                                {sessions.tidal.identityError && !sessions.tidal.identity && (
+                                                    <p className='text-[10px] text-amber-600 dark:text-amber-400 truncate'>⚠ {sessions.tidal.identityError}</p>
+                                                )}
+                                            </div>
+                                        ) : (
+                                            <p className='mt-0.5 text-[10px] text-muted-foreground'>no paired device session — connect one below</p>
+                                        )}
                                     </div>
                                     {/* amazon */}
                                     <div className='rounded-md border px-2 py-1.5'>
@@ -460,6 +519,9 @@ const AdminPanel = () => {
                                                 ) : (
                                                     <span className='rounded border border-amber-600/40 px-1 py-0.5 text-[9px] text-amber-600'>cookies only — no license material</span>
                                                 ))}
+                                            {sessions.amazon.connected && sessions.amazon.customer?.countryCode && (
+                                                <span className='rounded border px-1 py-0.5 text-[9px] text-muted-foreground'>region {sessions.amazon.customer.countryCode}</span>
+                                            )}
                                             {sessions.amazon.connected && (
                                                 <Button
                                                     variant='ghost'
@@ -475,9 +537,21 @@ const AdminPanel = () => {
                                                 </Button>
                                             )}
                                         </div>
-                                        <p className='mt-0.5 text-[10px] text-muted-foreground truncate'>
-                                            {sessions.amazon.connected ? `session present · via ${sessions.amazon.sources.join('+') || 'unknown'}` : 'no session imported'}
-                                        </p>
+                                        {sessions.amazon.connected ? (
+                                            <div className='mt-1 space-y-0.5'>
+                                                <p className='text-[11px] font-medium text-foreground/90 truncate'>
+                                                    {sessions.amazon.customer?.name ?? sessions.amazon.customer?.givenName ?? 'Amazon account'}
+                                                    {sessions.amazon.customer?.marketplace && <span className='ml-1.5 text-[9px] font-normal text-muted-foreground'>amazon.{sessions.amazon.customer.marketplace}{sessions.amazon.customer.locale ? ` · ${sessions.amazon.customer.locale}` : ''}</span>}
+                                                </p>
+                                                <p className='text-[10px] text-muted-foreground truncate'>
+                                                    via {sessions.amazon.sources.join('+') || 'unknown'}
+                                                    {sessions.amazon.lastRefreshedAt ? ` · session refreshed ${ago(sessions.amazon.lastRefreshedAt)}` : ''}
+                                                    {sessions.amazon.tokenExpiresAt ? ` · token ${until(sessions.amazon.tokenExpiresAt)}` : ''}
+                                                </p>
+                                            </div>
+                                        ) : (
+                                            <p className='mt-0.5 text-[10px] text-muted-foreground'>no session imported</p>
+                                        )}
                                     </div>
                                 </div>
                             ) : (

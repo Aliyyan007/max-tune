@@ -18,9 +18,13 @@ export type SpotifySessionView = {
     /** Username captured at connect time (session:spotify-meta). */
     user: string | null;
     connectedAt: number | null;
+    /** Account username embedded in the librespot session blob itself — always
+     * available synchronously, unlike the probed display identity. */
+    username: string | null;
     /** Live-probed identity — best effort, cached. */
     identity: { name: string | null; product: 'premium' | 'free' | null; region: string | null } | null;
-    identityProbeAt: number | null;
+    /** Why the identity probe last failed — diagnosability beats silent blanks. */
+    identityError: string | null;
     oauth: { hasRefreshToken: boolean; expiresAt: number | null } | null;
 };
 
@@ -28,6 +32,8 @@ export type TidalSessionView = {
     connected: boolean;
     source: 'settings' | 'env' | null;
     accessTokenExpiresAt: number | null;
+    identity: { userId: number | null; countryCode: string | null; tier: 'premium' | 'free' | null; tierLabel: string | null; highestSoundQuality: string | null } | null;
+    identityError: string | null;
 };
 
 export type AmazonSessionView = {
@@ -36,6 +42,10 @@ export type AmazonSessionView = {
     /** True when the session carries the mobile license material needed for
      * Widevine CDM sign-off — cookie-only exports are metadata-capable only. */
     mobileLicenseMaterial: boolean;
+    customer: { name: string | null; givenName: string | null; countryCode: string | null; marketplace: string | null; locale: string | null } | null;
+    registeredAt: number | null;
+    lastRefreshedAt: number | null;
+    tokenExpiresAt: number | null;
 };
 
 export type SessionOverview = {
@@ -63,15 +73,24 @@ function dataFiles(pattern: RegExp): string[] {
     }
 }
 
-// ---- Spotify live identity probe (cached; fire-and-forget refresh) ----
-// The probe is 1-2 external HTTP calls; stats must never block on it. The
-// cached result is returned immediately and a stale cache refreshes in the
-// background.
-let identityCache: { at: number; value: SpotifySessionView['identity'] } | null = null;
-let identityProbeInFlight = false;
+function readDataJson(file: string): any | null {
+    try {
+        return parseJson(fs.readFileSync(path.join(process.cwd(), 'data', file), 'utf-8'));
+    } catch {
+        return null;
+    }
+}
+
+// ---- live identity probes (cached; fire-and-forget refresh) ----
+// Probes cost 1-3 external HTTP calls; stats must never block on them. Cached
+// results render immediately and stale caches refresh in the background.
+type ProbeState<T> = { at: number; value: T | null; error: string | null; inFlight: boolean };
+const spotifyProbe: ProbeState<SpotifySessionView['identity']> = { at: 0, value: null, error: null, inFlight: false };
+const tidalProbe: ProbeState<TidalSessionView['identity']> = { at: 0, value: null, error: null, inFlight: false };
 const IDENTITY_TTL_MS = 10 * 60 * 1000;
 
-async function probeSpotifyIdentityLive(oauthMaterials: any[]): Promise<SpotifySessionView['identity']> {
+async function probeSpotifyIdentityLive(oauthMaterials: any[]): Promise<NonNullable<SpotifySessionView['identity']>> {
+    let lastError = 'no usable oauth material';
     for (const creds of oauthMaterials.slice(0, 2)) {
         try {
             let accessToken = String(creds?.access_token ?? '');
@@ -88,7 +107,10 @@ async function probeSpotifyIdentityLive(oauthMaterials: any[]): Promise<SpotifyS
                 );
                 accessToken = String(refreshed.data?.access_token ?? accessToken);
             }
-            if (!accessToken) continue;
+            if (!accessToken) {
+                lastError = 'no access token in oauth material';
+                continue;
+            }
             const me = await axios.get('https://api.spotify.com/v1/me', { headers: { Authorization: `Bearer ${accessToken}` }, timeout: 6500 });
             const product = String(me.data?.product ?? '').toLowerCase();
             return {
@@ -96,27 +118,95 @@ async function probeSpotifyIdentityLive(oauthMaterials: any[]): Promise<SpotifyS
                 product: product === 'premium' ? 'premium' : product ? 'free' : null,
                 region: me.data?.country ? String(me.data.country).toUpperCase() : null
             };
-        } catch {}
+        } catch (e: any) {
+            const status = e?.response?.status;
+            lastError = status ? `spotify probe HTTP ${status}` : String(e?.message ?? e).slice(0, 80);
+        }
     }
-    return null;
+    throw new Error(lastError);
 }
 
-function refreshSpotifyIdentity(oauthMaterials: any[]) {
-    if (identityProbeInFlight) return;
-    if (identityCache && Date.now() - identityCache.at < IDENTITY_TTL_MS) return;
-    if (!oauthMaterials.length) return;
-    identityProbeInFlight = true;
-    probeSpotifyIdentityLive(oauthMaterials)
-        .then((value) => {
-            // A null result means every probe attempt failed — keep any older
-            // successful identity rather than blanking the panel on a blip.
-            if (value) identityCache = { at: Date.now(), value };
-            else if (!identityCache) identityCache = { at: Date.now(), value: null };
+async function probeTidalIdentityLive(): Promise<NonNullable<TidalSessionView['identity']>> {
+    // refreshTidalToken mints a valid access token from the stored refresh token
+    // (or returns the still-valid one); the shared cache holds the freshest copy.
+    const { refreshTidalToken } = await import('./platforms/tidal');
+    const { getSettingShared } = await import('./token-pool');
+    let token = await refreshTidalToken().catch(() => null);
+    if (!token) token = (await getSettingShared('tidalAccessToken').catch(() => undefined)) ?? null;
+    if (!token) throw new Error('no access token available');
+    const UA = 'TIDAL/1.0';
+    const session = (
+        await axios.get('https://api.tidal.com/v1/sessions', {
+            headers: { authorization: `Bearer ${token}`, 'User-Agent': UA },
+            timeout: 8000
         })
-        .catch(() => {})
-        .finally(() => {
-            identityProbeInFlight = false;
-        });
+    ).data;
+    const userId = Number(session?.userId ?? 0) || null;
+    const countryCode = session?.countryCode ? String(session.countryCode).toUpperCase() : null;
+    const identity: NonNullable<TidalSessionView['identity']> = { userId, countryCode, tier: null, tierLabel: null, highestSoundQuality: null };
+    if (userId) {
+        try {
+            const sub = (
+                await axios.get(`https://api.tidal.com/v1/users/${userId}/subscription`, {
+                    params: { countryCode: countryCode ?? 'US' },
+                    headers: { authorization: `Bearer ${token}`, 'User-Agent': UA },
+                    timeout: 8000
+                })
+            ).data;
+            const quality = String(sub?.highestSoundQuality ?? sub?.soundQuality ?? '').toUpperCase();
+            const type = String(sub?.subscription?.type ?? sub?.type ?? '').toUpperCase();
+            if (quality || type || typeof sub?.premiumAccess === 'boolean') {
+                const premium = sub?.premiumAccess === true || /LOSSLESS|HIFI|HI_RES|MASTER|HIGH/.test(quality) || /PLUS|HIFI|PREMIUM/.test(type);
+                identity.tier = premium ? 'premium' : 'free';
+                identity.highestSoundQuality = quality || null;
+                identity.tierLabel = [type, quality].filter(Boolean).join(' · ') || null;
+            }
+        } catch {
+            // subscription endpoint is legacy/best-effort — identity still valid without it
+        }
+    }
+    return identity;
+}
+
+function refreshProbes(oauthMaterials: any[], tidalConnected: boolean): Promise<void>[] {
+    const cold: Promise<void>[] = [];
+    if (!spotifyProbe.inFlight && Date.now() - spotifyProbe.at >= IDENTITY_TTL_MS && oauthMaterials.length) {
+        spotifyProbe.inFlight = true;
+        const firstEver = spotifyProbe.at === 0;
+        const p = probeSpotifyIdentityLive(oauthMaterials)
+            .then((value) => {
+                spotifyProbe.value = value;
+                spotifyProbe.error = null;
+                spotifyProbe.at = Date.now();
+            })
+            .catch((e) => {
+                spotifyProbe.error = String(e?.message ?? e).slice(0, 100);
+                spotifyProbe.at = Date.now();
+            })
+            .finally(() => {
+                spotifyProbe.inFlight = false;
+            });
+        if (firstEver) cold.push(p);
+    }
+    if (!tidalProbe.inFlight && Date.now() - tidalProbe.at >= IDENTITY_TTL_MS && tidalConnected) {
+        tidalProbe.inFlight = true;
+        const firstEver = tidalProbe.at === 0;
+        const p = probeTidalIdentityLive()
+            .then((value) => {
+                tidalProbe.value = value;
+                tidalProbe.error = null;
+                tidalProbe.at = Date.now();
+            })
+            .catch((e) => {
+                tidalProbe.error = String(e?.message ?? e).slice(0, 100);
+                tidalProbe.at = Date.now();
+            })
+            .finally(() => {
+                tidalProbe.inFlight = false;
+            });
+        if (firstEver) cold.push(p);
+    }
+    return cold;
 }
 
 export async function sessionOverview(): Promise<SessionOverview> {
@@ -133,19 +223,34 @@ export async function sessionOverview(): Promise<SessionOverview> {
     const oauthFiles = dataFiles(/^spotify-oauth-.*\.json$/);
     const meta = parseJson(redisMeta);
 
+    // The librespot session blob carries the account username — synchronous
+    // identity even when no oauth material exists for live probing.
+    const sessionBlobs = [parseJson(redisSession), envSession, ...sessionFiles.slice(0, 2).map(readDataJson)].filter(Boolean);
+    const username = sessionBlobs.map((b) => (b?.username ? String(b.username) : null)).find(Boolean) ?? null;
+
     const oauthMaterials: any[] = [];
     const redisOAuthParsed = parseJson(redisOAuth);
     if (redisOAuthParsed) oauthMaterials.push(redisOAuthParsed);
     if (envSession?.refresh_token) oauthMaterials.push(envSession);
     for (const file of oauthFiles.slice(0, 2)) {
-        try {
-            const parsed = parseJson(fs.readFileSync(path.join(process.cwd(), 'data', file), 'utf-8'));
-            if (parsed) oauthMaterials.push(parsed);
-        } catch {}
+        const parsed = readDataJson(file);
+        if (parsed) oauthMaterials.push(parsed);
     }
     const oauthPrimary = oauthMaterials[0] ?? null;
 
-    refreshSpotifyIdentity(oauthMaterials);
+    // ---- tidal ----
+    const { getSetting } = await import('./token-pool');
+    const [sharedRefresh, sharedAccessExpiry] = await Promise.all([
+        kvGet('setting:tidalRefreshToken').catch(() => null),
+        kvGet('setting:tidalAccessTokenExpiresAt').catch(() => null)
+    ]);
+    const tidalRefresh = sharedRefresh || getSetting('tidalRefreshToken') || process.env.TIDAL_REFRESH_TOKEN || '';
+    const tidalConnected = !!tidalRefresh.trim();
+
+    const coldProbes = refreshProbes(oauthMaterials, tidalConnected);
+    if (coldProbes.length) {
+        await Promise.race([Promise.allSettled(coldProbes), new Promise((r) => setTimeout(r, 4500))]);
+    }
 
     const spotifySources: SessionSource[] = [];
     if (redisSession) spotifySources.push('redis');
@@ -157,8 +262,9 @@ export async function sessionOverview(): Promise<SessionOverview> {
         sources: spotifySources,
         user: meta?.user ? String(meta.user) : null,
         connectedAt: Number(meta?.connectedAt ?? 0) || null,
-        identity: identityCache?.value ?? null,
-        identityProbeAt: identityCache?.at ?? null,
+        username,
+        identity: spotifyProbe.value,
+        identityError: oauthMaterials.length ? spotifyProbe.error : 'no oauth material — reconnect with the current flow to enable live tier probing',
         oauth: oauthPrimary
             ? {
                   hasRefreshToken: !!oauthPrimary.refresh_token,
@@ -167,36 +273,41 @@ export async function sessionOverview(): Promise<SessionOverview> {
             : null
     };
 
-    // ---- tidal ----
-    const { getSetting } = await import('./token-pool');
-    const [sharedRefresh, sharedAccessExpiry] = await Promise.all([
-        kvGet('setting:tidalRefreshToken').catch(() => null),
-        kvGet('setting:tidalAccessTokenExpiresAt').catch(() => null)
-    ]);
-    const tidalRefresh = sharedRefresh || getSetting('tidalRefreshToken') || process.env.TIDAL_REFRESH_TOKEN || '';
     const tidal: TidalSessionView = {
-        connected: !!tidalRefresh.trim(),
-        source: tidalRefresh.trim() ? (sharedRefresh || getSetting('tidalRefreshToken') ? 'settings' : 'env') : null,
-        accessTokenExpiresAt: Number(sharedAccessExpiry ?? 0) || null
+        connected: tidalConnected,
+        source: tidalConnected ? (sharedRefresh || getSetting('tidalRefreshToken') ? 'settings' : 'env') : null,
+        accessTokenExpiresAt: Number(sharedAccessExpiry ?? 0) || null,
+        identity: tidalProbe.value,
+        identityError: tidalProbe.error
     };
 
     // ---- amazon ----
     const redisAmazon = parseJson(await kvGet('session:amazon').catch(() => null));
     const envAmazon = parseJson(process.env.AMAZON_SESSION_JSON);
-    const amazonFile = dataFiles(/^amazon-session\.json$/);
-    let fileAmazon: any = null;
-    try {
-        fileAmazon = amazonFile.length ? parseJson(fs.readFileSync(path.join(process.cwd(), 'data', amazonFile[0]), 'utf-8')) : null;
-    } catch {}
+    const amazonFiles = dataFiles(/^amazon-session\.json$/);
+    const fileAmazon = amazonFiles.length ? readDataJson(amazonFiles[0]) : null;
     const anyAmazon = redisAmazon ?? fileAmazon ?? envAmazon;
     const amazonSources: SessionSource[] = [];
     if (redisAmazon) amazonSources.push('redis');
     if (envAmazon) amazonSources.push('env');
     if (fileAmazon) amazonSources.push('file');
+    const customerInfo = anyAmazon?.customer_info && typeof anyAmazon.customer_info === 'object' ? anyAmazon.customer_info : null;
     const amazon: AmazonSessionView = {
         connected: !!anyAmazon,
         sources: amazonSources,
-        mobileLicenseMaterial: !!(anyAmazon?.adp_token && anyAmazon?.device_private_key_pem)
+        mobileLicenseMaterial: !!(anyAmazon?.adp_token && anyAmazon?.device_private_key_pem),
+        customer: anyAmazon
+            ? {
+                  name: customerInfo?.name ? String(customerInfo.name) : null,
+                  givenName: customerInfo?.given_name ? String(customerInfo.given_name) : null,
+                  countryCode: anyAmazon.country_code ? String(anyAmazon.country_code).toUpperCase() : null,
+                  marketplace: anyAmazon.domain_tld ? String(anyAmazon.domain_tld) : null,
+                  locale: anyAmazon.locale ? String(anyAmazon.locale) : null
+              }
+            : null,
+        registeredAt: Number(anyAmazon?.registered_at ?? 0) * 1000 || null,
+        lastRefreshedAt: Number(anyAmazon?.last_refreshed_at ?? 0) * 1000 || null,
+        tokenExpiresAt: Number(anyAmazon?.expires_at ?? 0) * 1000 || null
     };
 
     return { spotify, tidal, amazon };
@@ -221,7 +332,9 @@ export async function disconnectSession(platform: 'spotify' | 'tidal' | 'amazon'
     if (platform === 'spotify') {
         await Promise.all([kvDel('session:spotify').catch(() => {}), kvDel('session:spotify-oauth').catch(() => {}), kvDel('session:spotify-meta').catch(() => {})]);
         rm(/^spotify-(?!env-session).*\.json$/);
-        identityCache = null;
+        spotifyProbe.at = 0;
+        spotifyProbe.value = null;
+        spotifyProbe.error = null;
         return { disconnected: true, note: process.env.SPOTIFY_SESSION_JSON ? 'SPOTIFY_SESSION_JSON env var still provides a session — remove it in your host env config for a full disconnect' : undefined };
     }
     if (platform === 'tidal') {
@@ -234,6 +347,9 @@ export async function disconnectSession(platform: 'spotify' | 'tidal' | 'amazon'
             kvDel('setting:tidalAccessToken').catch(() => {}),
             kvDel('setting:tidalAccessTokenExpiresAt').catch(() => {})
         ]);
+        tidalProbe.at = 0;
+        tidalProbe.value = null;
+        tidalProbe.error = null;
         return { disconnected: true, note: process.env.TIDAL_REFRESH_TOKEN ? 'TIDAL_REFRESH_TOKEN env var still provides a session — remove it in your host env config for a full disconnect' : undefined };
     }
     // amazon
