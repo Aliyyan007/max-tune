@@ -19,6 +19,18 @@ if [ ! -f bin/amdl ]; then
   chmod +x bin/amdl
 fi
 
+# SpotiRip (PlayPlay) — optional bonus lane: restores full-audio Spotify for
+# DRM-migrated accounts. Strictly non-fatal: if the fetch or the smoke test
+# fails (e.g. musl host without gcompat), the lane simply stays disabled and
+# the rest of the toolchain is unaffected.
+if command -v node >/dev/null 2>&1 && [ -f tools/provision-spotirip.mjs ]; then
+  if node tools/provision-spotirip.mjs; then
+    echo "[provision] spotirip ok"
+  else
+    echo "[provision] WARNING: spotirip provisioning failed — PlayPlay lane disabled, continuing" >&2
+  fi
+fi
+
 if ! command -v python3 >/dev/null 2>&1; then
   echo "[provision] ERROR: python3 is required for Spotify/Amazon native jobs" >&2
   exit 1

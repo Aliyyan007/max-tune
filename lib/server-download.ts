@@ -24,7 +24,7 @@ import axios from 'axios';
 import { resolveDeezerTrack, resolveDeezerPreview, blowfishKey } from './platforms/deezer';
 import { resolveTidalTrack, resolveTidalPreview } from './platforms/tidal';
 import { getDownloadInfo } from './qobuz-dl-server';
-import { downloadAppleNative, resolveAmazonStreams, streamSpotifyNative, ffmpegBin } from './platforms/native-tools';
+import { downloadAppleNative, resolveAmazonStreams, streamSpotifyNative, ffmpegBin, downloadSpotifyViaSpotirip, spotiripUsable } from './platforms/native-tools';
 import { downloadTokenPlan, pickToken, reportDownloadFailure, reportDownloadSuccess } from './token-pool';
 import {
     AccountCapacityError,
@@ -797,13 +797,12 @@ async function rawProduce(source: string, trackId: string, spec: DownloadSpec, c
     }
 
     if (source === 'spotify' || source === 'spotify-native') {
-        // Spotify's key refusal is server-side and immutable per migrated
-        // account — re-discovering it costs a daemon spawn plus the accesspoint
-        // key dance (10-30s) on every single download. A fresh blocked verdict
-        // therefore skips straight to the honest preview path. It is revalidated
-        // after a quiet period in case the session was reconnected with an
-        // unmigrated account, and a successful full download always re-marks
-        // the session capable.
+        // PlayPlay lane first: accounts migrated off the legacy audio-key
+        // protocol are exactly what the newer PlayPlay license scheme serves —
+        // the SpotiRip binary performs the same license flow the official
+        // clients use. The lane is cheap to attempt (a few seconds, no python
+        // daemon), and any failure falls through to the legacy ladder below,
+        // which can still serve accounts Spotify has not migrated.
         if (!spotifyEvidenceHydrated) {
             // The verdict persists in Redis but each process starts memory-empty;
             // one lazy hydration per process keeps restarts from re-discovering
@@ -811,6 +810,41 @@ async function rawProduce(source: string, trackId: string, spec: DownloadSpec, c
             spotifyEvidenceHydrated = true;
             await hydrateAccountEvidence([{ platform: 'spotify', token: SPOTIFY_VIRTUAL_ACCOUNT }]).catch(() => {});
         }
+        let playPlayErr: any = null;
+        // License refusals are per-account server-side enforcement — but unlike
+        // the immutable legacy migration they flap in waves, so a blocked
+        // verdict skips the lane for a shorter window (6h) and re-tests after.
+        // Success or a new session always re-marks the lane capable.
+        const ppEvidence = getAccountEvidence('spotify', SPOTIFY_VIRTUAL_ACCOUNT);
+        const ppBlocked =
+            ppEvidence?.playPlay === 'blocked' && Date.now() - Number(ppEvidence.playPlayAt ?? ppEvidence.at ?? 0) < 6 * 60 * 60 * 1000;
+        if (spotiripUsable() && !ppBlocked) {
+            try {
+                const r = await downloadSpotifyViaSpotirip(trackId);
+                if (ppEvidence?.playPlay !== 'capable') {
+                    noteAccountEvidence('spotify', SPOTIFY_VIRTUAL_ACCOUNT, { playPlay: 'capable', playPlayAt: Date.now() });
+                }
+                return {
+                    stream: fs.createReadStream(r.file),
+                    format: r.format,
+                    contentLength: r.size || undefined,
+                    cleanup: r.cleanup
+                };
+            } catch (e: any) {
+                playPlayErr = e;
+                if (/drm_license_refused/i.test(e?.message ?? '')) {
+                    noteAccountEvidence('spotify', SPOTIFY_VIRTUAL_ACCOUNT, { playPlay: 'blocked', playPlayAt: Date.now() });
+                }
+            }
+        }
+        // Spotify's key refusal is server-side and immutable per migrated
+        // account — re-discovering it costs a daemon spawn plus the accesspoint
+        // key dance (10-30s) on every single download. A fresh blocked verdict
+        // therefore skips straight to the honest preview path. It is revalidated
+        // after a quiet period in case the session was reconnected with an
+        // unmigrated account, and a successful full download always re-marks
+        // the session capable. (Hydration happened above, before the PlayPlay
+        // lane check.)
         const spotifyEvidence = getAccountEvidence('spotify', SPOTIFY_VIRTUAL_ACCOUNT);
         if (spotifyEvidence?.fullAudio === 'blocked' && Date.now() - Number(spotifyEvidence.at ?? 0) < 24 * 60 * 60 * 1000) {
             throw new DownloadError('entitlement', 'drm_migrated: Spotify refuses audio keys to this account server-side (PlayPlay DRM migration) — full audio is unavailable for the connected account');
@@ -831,7 +865,14 @@ async function rawProduce(source: string, trackId: string, spec: DownloadSpec, c
                 if (/premium_required|drm_migrated/i.test(e?.message ?? '')) throw e;
             }
         }
-        throw lastErr ?? new Error('spotify download failed');
+        // When both lanes fail, prefer the deterministic verdict: a PlayPlay
+        // license refusal/auth rejection is a precise per-account answer,
+        // while a plain legacy-lane failure (dead session, metadata hiccup)
+        // says nothing about what the account could actually serve. Swallowing
+        // the precise error would misclassify the job and mask the honest
+        // preview fallback the entitlement verdict entitles the user to.
+        if (lastErr && playPlayErr instanceof DownloadError && !(lastErr instanceof DownloadError)) throw playPlayErr;
+        throw lastErr ?? playPlayErr ?? new Error('spotify download failed');
     }
 
     if (source === 'apple-preview') {

@@ -140,6 +140,152 @@ function spotifyCredFile(): string | null {
     return found.sort((a, b) => fs.statSync(b).mtimeMs - fs.statSync(a).mtimeMs)[0] ?? null;
 }
 
+// ---------------------------------------------------------------------------
+// SpotiRip (PlayPlay) lane — mcbabel/SpotiRip-Lossless, provisioned into bin/.
+// Spotify's newer PlayPlay DRM is the license scheme migrated accounts are
+// actually served through, so this lane is tried before the legacy librespot
+// daemon whose audio-key requests migrated accounts now refuse (code 1).
+// Deliberately named without a `spotify-` prefix: the librespot session scan
+// would otherwise match the file and the daemon would crash parsing it.
+const SPOTIRIP_CREDS_NAME = 'playplay-creds.json';
+const SPOTIRIP_TIMEOUT_MS = Math.max(30_000, Number(process.env.SPOTIRIP_TIMEOUT_MS ?? 150_000) || 150_000);
+
+export function spotiripBin(): string | null {
+    if (process.env.SPOTIRIP === '0' || process.env.SPOTIRIP_DISABLED) return null;
+    const envBin = process.env.SPOTIRIP_BIN?.trim();
+    if (envBin) return fs.existsSync(envBin) ? envBin : null;
+    const name = process.platform === 'win32' ? 'spotirip-lossless.exe' : 'spotirip-lossless';
+    for (const p of [path.join(process.cwd(), 'bin', name), path.join('/app/bin', name)]) {
+        if (fs.existsSync(p)) return p;
+    }
+    return null;
+}
+
+// The tool's credential file is go-librespot's stored-credentials shape
+// ({username, data:<b64>, device_id}) — `data` is the same reusable-credentials
+// byte string the librespot-python session blob carries under `credentials`.
+function deriveSpotiripCreds(sessionBlobJson: string): string | null {
+    try {
+        const blob = JSON.parse(sessionBlobJson);
+        const username = typeof blob?.username === 'string' ? blob.username : '';
+        const creds = typeof blob?.credentials === 'string' ? blob.credentials : '';
+        if (!username || !creds) return null;
+        const deviceId = crypto.createHash('sha256').update(`spotirip:${username}`).digest('hex').slice(0, 40);
+        return JSON.stringify({ username, data: creds, device_id: deviceId });
+    } catch {
+        return null;
+    }
+}
+
+// PlayPlay credentials file — explicit import (data/playplay-creds.json written
+// by hydration from session:spotify-playplay) wins; otherwise derive lazily
+// from the newest librespot session blob so the already-connected account
+// needs no second sign-in.
+export function spotiripCredsFile(): string | null {
+    materializeSessions();
+    const p = path.join(process.cwd(), 'data', SPOTIRIP_CREDS_NAME);
+    if (fs.existsSync(p)) return p;
+    const blob = spotifyCredFile();
+    if (!blob) return null;
+    const derived = deriveSpotiripCreds(fs.readFileSync(blob, 'utf-8'));
+    if (!derived) return null;
+    try {
+        fs.mkdirSync(path.dirname(p), { recursive: true });
+        const tmp = `${p}.tmp`;
+        fs.writeFileSync(tmp, derived, { mode: 0o600 });
+        fs.renameSync(tmp, p);
+        return p;
+    } catch {
+        return null;
+    }
+}
+
+export function spotiripUsable(): boolean {
+    return spotiripBin() !== null && spotiripCredsFile() !== null;
+}
+
+export type SpotiripResult = { file: string; format: string; size: number; cleanup: () => void };
+
+// One full-track download via the PlayPlay lane. Errors are prefixed so the
+// caller can classify: spotify_rate_limited (transient, retry later),
+// drm_license_refused (deterministic per-account refusal → honest preview),
+// playplay_auth (session rejected — reconnect), anything else tool failure.
+export async function downloadSpotifyViaSpotirip(trackId: string): Promise<SpotiripResult> {
+    const bin = spotiripBin();
+    if (!bin) throw new Error('spotirip_not_provisioned: bin/spotirip-lossless missing — run tools/provision-spotirip.mjs');
+    const creds = spotiripCredsFile();
+    if (!creds) throw new Error('no_credentials: no Spotify session available for the PlayPlay lane');
+    const outDir = fs.mkdtempSync(path.join(os.tmpdir(), 'spotirip-'));
+    const cleanup = () => {
+        try {
+            fs.rmSync(outDir, { recursive: true, force: true });
+        } catch {}
+    };
+    let ffmpegDir: string | null = null;
+    try {
+        ffmpegDir = path.dirname(ffmpegBin());
+    } catch {}
+    const env: Record<string, string> = ffmpegDir ? { PATH: `${ffmpegDir}${path.delimiter}${process.env.PATH ?? ''}` } : {};
+    const url = `https://open.spotify.com/track/${trackId}`;
+    // Serialized with the legacy lane: parallel jobs sharing one account fire
+    // parallel PlayPlay license requests, which is exactly the pattern
+    // Spotify's per-account rate limiting (429) punishes. One download at a
+    // time per process keeps the lane under the enforcement radar.
+    const { out, err, code } = await withLibrespotLock(() =>
+        runNativeToolFull(
+            bin,
+            [
+                '--credentials', creds,
+                '-o', outDir,
+                '--output-template', 'audio.{ext}',
+                '--audio-quality', 'best',
+                '--concurrent', '1',
+                '--on-duplicate', 'replace',
+                url
+            ],
+            env,
+            SPOTIRIP_TIMEOUT_MS
+        )
+    );
+    let produced: string | null = null;
+    try {
+        produced = fs.readdirSync(outDir).find((f) => /^audio\.(flac|ogg|mp4|m4a)$/i.test(f)) ?? null;
+    } catch {}
+    if (code !== 0 || !produced) {
+        cleanup();
+        // Classify against the RAW output — the sanitized surface text is
+        // truncated hard, and the decisive phrase ("refused the license")
+        // sits at the start of the tool's failure summary, long before the
+        // format list that fills the tail. Only the sanitized version may
+        // reach the user-facing message. Explicit kinds matter because regex
+        // classification cannot tell a transient rate limit (queue should
+        // retry later) apart from a deterministic license refusal (terminal,
+        // honest preview fallback).
+        const probe = `${err}\n${out}`.slice(-2400);
+        const tail = sanitizeToolLog(probe);
+        // Network transport errors must match before the auth/license buckets:
+        // the tool prefixes every failure with the failing phase ("Spotify
+        // login: …"), so a DNS/TCP hiccup otherwise masquerades as an auth
+        // rejection and terminal-masks a job that would succeed on retry.
+        if (/dial tcp|no such host|lookup .* on |i\/o timeout|connection refused|connection reset|EOF|tls handshake|network is unreachable|temporary failure/i.test(probe)) {
+            throw new DownloadError('network', `spotify_transport: ${tail}`);
+        }
+        if (/rate.?limit|429|too many requests/i.test(probe)) {
+            throw new DownloadError('network', `spotify_rate_limited: Spotify is rate limiting this account — try again later. ${tail}`);
+        }
+        if (/refused the license|refused.*for this track|no supported audio format/i.test(probe)) {
+            throw new DownloadError('entitlement', `drm_license_refused: ${tail || 'Spotify refused the PlayPlay license for every format'}`);
+        }
+        if (/login|credential|authenticat|unauthorized|bad credentials/i.test(probe)) {
+            throw new DownloadError('auth', `playplay_auth: ${tail || 'Spotify rejected the PlayPlay session — reconnect'}`);
+        }
+        throw new Error(`spotirip failed (exit ${code ?? '?'}): ${tail || 'no output'}`);
+    }
+    const file = path.join(outDir, produced);
+    const ext = produced.split('.').pop()!.toLowerCase();
+    return { file, format: ext === 'mp4' ? 'm4a' : ext, size: fs.statSync(file).size, cleanup };
+}
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 // protobuf 6.x (pywidevine dep) rejects librespot's old generated _pb2 files —
@@ -244,6 +390,27 @@ export async function hydrateSessionsFromRedis(force = false): Promise<void> {
             fs.writeFileSync(p, v, { mode: 0o600 });
         };
         await writeIfChanged('spotify-redis.json', 'session:spotify');
+        // SpotiRip (PlayPlay) credentials. An explicit import
+        // (`session:spotify-playplay` — the tool's own device-code sign-in
+        // output) wins; otherwise the librespot session blob is reshaped into
+        // the go-librespot stored-credentials file — same reusable-credential
+        // bytes, different envelope. Verified end-to-end: a transplanted blob
+        // authenticates and receives PlayPlay licenses.
+        const playplayPath = path.join(dir, SPOTIRIP_CREDS_NAME);
+        const playplayShared = await kvGet('session:spotify-playplay');
+        const spotifyShared = playplayShared ? null : await kvGet('session:spotify');
+        const playplayContent =
+            playplayShared ?? (spotifyShared ? deriveSpotiripCreds(spotifyShared) : null);
+        if (playplayContent) {
+            if (!fs.existsSync(playplayPath) || fs.readFileSync(playplayPath, 'utf-8') !== playplayContent) {
+                fs.mkdirSync(dir, { recursive: true });
+                fs.writeFileSync(playplayPath, playplayContent, { mode: 0o600 });
+            }
+        } else if (redisAuthoritative && fs.existsSync(playplayPath)) {
+            try {
+                fs.rmSync(playplayPath, { force: true });
+            } catch {}
+        }
         const amazonPath = path.join(dir, 'amazon-session.json');
         const amazonShared = await kvGet('session:amazon');
         if (amazonShared) {

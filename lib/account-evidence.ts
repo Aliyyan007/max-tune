@@ -9,6 +9,12 @@ export type AccountEvidence = {
     region?: string;
     tier?: 'unknown' | 'free' | 'premium';
     fullAudio?: 'unknown' | 'capable' | 'blocked';
+    // PlayPlay lane verdict, tracked on a separate axis: legacy-key refusal
+    // (fullAudio) and PlayPlay-license refusal are independent server-side
+    // enforcements — a migrated account is typically legacy-blocked but
+    // PlayPlay-capable, so one axis must never mask the other lane.
+    playPlay?: 'unknown' | 'capable' | 'blocked';
+    playPlayAt?: number;
     invalid?: boolean;
     at?: number;
 };
@@ -44,6 +50,7 @@ export function noteAccountEvidence(platform: string, token: string, meta: Accou
         prior.region === merged.region &&
         prior.tier === merged.tier &&
         prior.fullAudio === merged.fullAudio &&
+        prior.playPlay === merged.playPlay &&
         prior.invalid === merged.invalid &&
         Date.now() - Number(prior.at ?? 0) < 10 * 60 * 1000;
     if (unchanged) return;

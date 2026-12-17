@@ -61,10 +61,35 @@ Max Tune is Aliyyan's substantial multi-platform evolution of the original Qobuz
   rejected when probe evidence shows the platform supplied lossy audio — never
   package lossy audio in a cosmetic lossless container. `SOURCE` remains the
   default and preserves the native bitstream/container.
-- **Spotify** downloads go through a persistent librespot daemon
-  (`tools/spotify-native.py --daemon` + `SpotifyDaemon` in native-tools.ts) —
-  session stays warm; per-track cost is just the CDN fetch. Serialized by
-  design (one stream per session).
+- **Spotify** downloads resolve through two lanes in order (both in
+  `lib/platforms/native-tools.ts`, wired in `rawProduce` in server-download.ts):
+  1. **PlayPlay lane** (`downloadSpotifyViaSpotirip`) — `bin/spotirip-lossless`
+     (mcbabel/SpotiRip-Lossless, provisioned at build time by
+     `tools/provision-spotirip.mjs` — pinned version + sha256, never committed;
+     `npm run provision:spotirip` for local dev). Spotify migrates accounts off
+     the legacy audio-key protocol onto PlayPlay licenses server-side; this lane
+     performs the license flow official clients use, so migrated accounts are
+     exactly what it serves. Credentials auto-derive from the connected
+     librespot session blob (same reusable-credentials bytes, go-librespot file
+     shape) into `data/playplay-creds.json` during hydration — deliberately NOT
+     named `spotify-*` so the librespot session scan never picks it up.
+     Explicit device-code creds can be imported via admin action
+     `import-spotify-playplay` (Redis `session:spotify-playplay` wins over the
+     derivation). Error taxonomy: license refusal → entitlement (terminal,
+     honest preview), rate limit/transport → network (queue retry), session
+     rejection → auth. Refusal verdicts skip the lane for 6h (`playPlay`
+     evidence axis — independent from the legacy `fullAudio` axis; enforcement
+     flaps in waves, so do not use the 24h legacy TTL here). The lane is
+     serialized with the legacy daemon through `withLibrespotLock` — parallel
+     license requests on one account are the 429 trigger. Note the binary is
+     CGo/glibc-linked: musl images need `gcompat + libstdc++` (worker
+     Dockerfile already installs them).
+  2. **Legacy lane** — persistent librespot daemon
+     (`tools/spotify-native.py --daemon` + `SpotifyDaemon`) — session stays
+     warm; per-track cost is just the CDN fetch. Still serves accounts Spotify
+     has not yet migrated; `drm_migrated` verdicts skip it for 24h.
+  When both lanes fail, a deterministic PlayPlay verdict (DownloadError) wins
+  over a plain legacy-lane error.
 - **Quality is always max** — internal tier `'27'`, mapped per provider
   (Spotify→VERY_HIGH/320kbps Ogg Vorbis through the current librespot path,
   Amazon→Max, Apple→alac-hi, Tidal→HI_RES_LOSSLESS…). There is

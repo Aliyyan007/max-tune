@@ -178,6 +178,35 @@ export async function POST(request: NextRequest) {
                 };
                 break;
             }
+            case 'import-spotify-playplay': {
+                // Explicit PlayPlay credentials import — the .spotify-credentials.json
+                // produced by spotirip-lossless's own device-code sign-in. Normally
+                // unnecessary: hydration already derives the same file shape from the
+                // connected librespot session. This is the fallback for when that
+                // transplant stops authenticating.
+                const raw = body?.session ?? value;
+                if (!raw) throw new Error('session required');
+                const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+                if (!parsed?.username || typeof parsed.username !== 'string') throw new Error('playplay creds must include username');
+                if (!parsed?.data || typeof parsed.data !== 'string') throw new Error('playplay creds must include data (base64 reusable credentials)');
+                if (typeof parsed?.device_id !== 'string' || !/^[0-9a-f]{20,64}$/i.test(parsed.device_id)) {
+                    throw new Error('playplay creds must include a hex device_id');
+                }
+                const serialized = JSON.stringify({ username: parsed.username, data: parsed.data, device_id: parsed.device_id });
+                const dir = path.join(process.cwd(), 'data');
+                fs.mkdirSync(dir, { recursive: true });
+                fs.writeFileSync(path.join(dir, 'playplay-creds.json'), serialized, { mode: 0o600 });
+                const { kvSet } = await import('@/lib/queue');
+                await kvSet('session:spotify-playplay', serialized);
+                // Fresh credentials may be a different enforcement posture —
+                // clear lane verdicts so the next download genuinely re-tests.
+                try {
+                    const { noteAccountEvidence, SPOTIFY_VIRTUAL_ACCOUNT } = await import('@/lib/account-evidence');
+                    noteAccountEvidence('spotify', SPOTIFY_VIRTUAL_ACCOUNT, { playPlay: 'unknown', playPlayAt: 0 });
+                } catch {}
+                data = { imported: true, username: parsed.username };
+                break;
+            }
             case 'report-status': {
                 const id = String(body?.id ?? '');
                 const status = String(body?.status ?? '');

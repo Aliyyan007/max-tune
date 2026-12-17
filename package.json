@@ -10,6 +10,7 @@
     "sync:worker-standalone": "node tools/sync-worker-standalone.mjs",
     "build:worker": "esbuild worker/bootstrap-entry.ts --bundle --platform=node --format=esm --target=node22 --outfile=worker.mjs --external:ffmpeg-static --external:sharp --banner:js=\"import{createRequire}from'module';const require=createRequire(import.meta.url);\"",
     "worker": "node --env-file=.env worker.mjs",
+    "provision:spotirip": "node tools/provision-spotirip.mjs",
     "postinstall": "node tools/apply-patches.mjs"
   },
   "dependencies": {

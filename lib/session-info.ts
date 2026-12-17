@@ -337,8 +337,16 @@ export async function disconnectSession(platform: 'spotify' | 'tidal' | 'amazon'
         }
     };
     if (platform === 'spotify') {
-        await Promise.all([kvDel('session:spotify').catch(() => {}), kvDel('session:spotify-oauth').catch(() => {}), kvDel('session:spotify-meta').catch(() => {})]);
+        await Promise.all([
+            kvDel('session:spotify').catch(() => {}),
+            kvDel('session:spotify-oauth').catch(() => {}),
+            kvDel('session:spotify-meta').catch(() => {}),
+            // PlayPlay lane credentials — an explicit import is an independent
+            // key, but disconnecting Spotify must end every Spotify auth path.
+            kvDel('session:spotify-playplay').catch(() => {})
+        ]);
         rm(/^spotify-(?!env-session).*\.json$/);
+        rm(/^playplay-creds\.json$/);
         spotifyProbe.at = 0;
         spotifyProbe.value = null;
         spotifyProbe.error = null;
