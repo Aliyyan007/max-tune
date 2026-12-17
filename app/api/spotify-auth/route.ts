@@ -68,6 +68,13 @@ export async function POST(request: NextRequest) {
             // Identity metadata for the admin sessions view — the username is
             // known only at connect time, so persist it alongside the session.
             await kvSet('session:spotify-meta', JSON.stringify({ user: data?.user ?? null, connectedAt: Date.now() }));
+            // A fresh connection may be a different — possibly unmigrated —
+            // account: clear any DRM-migration verdict learned for the previous
+            // session so the next download genuinely re-tests key access.
+            try {
+                const { noteAccountEvidence, SPOTIFY_VIRTUAL_ACCOUNT } = await import('@/lib/account-evidence');
+                noteAccountEvidence('spotify', SPOTIFY_VIRTUAL_ACCOUNT, { fullAudio: 'unknown', invalid: false });
+            } catch {}
         } catch {}
         return Response.json({ success: true, data });
     } catch (e: any) {

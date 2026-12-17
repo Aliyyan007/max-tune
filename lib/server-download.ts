@@ -43,7 +43,7 @@ import { amazonSegmentRanges } from './amazon-ranges';
 import { rmrfSafe } from './temp-cleanup';
 import { scanFileDecode as scanFileDecodeShared, type DecodeScanVerdict } from './audio-decode-validation';
 import { probeAudioStreamInfo, codecIsLossless, type AudioStreamInfo } from './audio-quality';
-import { noteAccountEvidence, SPOTIFY_VIRTUAL_ACCOUNT } from './account-evidence';
+import { getAccountEvidence, hydrateAccountEvidence, noteAccountEvidence, SPOTIFY_VIRTUAL_ACCOUNT } from './account-evidence';
 
 export interface DownloadSpec {
     source: PlatformSource | 'apple-preview' | 'spotify-native' | 'apple-native' | 'amazon-native';
@@ -181,6 +181,7 @@ const sleepMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
 const retryBackoffMs = (attempt: number, base = 1000, cap = 15000) =>
     Math.min(cap, base * 2 ** Math.max(0, attempt - 1)) + Math.floor(Math.random() * 250);
 const positiveIntEnv = (name: string, fallback: number) => Math.max(1, Number(process.env[name] ?? fallback) || fallback);
+let spotifyEvidenceHydrated = false;
 async function axiosBuf(url: string, headers: Record<string, string> = {}, timeout = 300000, tries = positiveIntEnv('UPSTREAM_BUFFER_RETRIES', 8)): Promise<Buffer> {
     let last: any;
     for (let i = 0; i < tries; i++) {
@@ -796,6 +797,24 @@ async function rawProduce(source: string, trackId: string, spec: DownloadSpec, c
     }
 
     if (source === 'spotify' || source === 'spotify-native') {
+        // Spotify's key refusal is server-side and immutable per migrated
+        // account — re-discovering it costs a daemon spawn plus the accesspoint
+        // key dance (10-30s) on every single download. A fresh blocked verdict
+        // therefore skips straight to the honest preview path. It is revalidated
+        // after a quiet period in case the session was reconnected with an
+        // unmigrated account, and a successful full download always re-marks
+        // the session capable.
+        if (!spotifyEvidenceHydrated) {
+            // The verdict persists in Redis but each process starts memory-empty;
+            // one lazy hydration per process keeps restarts from re-discovering
+            // the migration state with a slow futile attempt.
+            spotifyEvidenceHydrated = true;
+            await hydrateAccountEvidence([{ platform: 'spotify', token: SPOTIFY_VIRTUAL_ACCOUNT }]).catch(() => {});
+        }
+        const spotifyEvidence = getAccountEvidence('spotify', SPOTIFY_VIRTUAL_ACCOUNT);
+        if (spotifyEvidence?.fullAudio === 'blocked' && Date.now() - Number(spotifyEvidence.at ?? 0) < 24 * 60 * 60 * 1000) {
+            throw new DownloadError('entitlement', 'drm_migrated: Spotify refuses audio keys to this account server-side (PlayPlay DRM migration) — full audio is unavailable for the connected account');
+        }
         const qMap: Record<string, 'normal' | 'high' | 'very_high' | 'lossless'> = { '27': 'very_high', '7': 'very_high', '6': 'high', '5': 'normal' };
         // '27'→lossless is a dead end upstream (keys need PlayPlay) — cap at Vorbis 320
         const ladder: ('normal' | 'high' | 'very_high' | 'lossless')[] = [qMap[quality] ?? 'very_high', 'high', 'normal'];
@@ -806,6 +825,9 @@ async function rawProduce(source: string, trackId: string, spec: DownloadSpec, c
                 return { stream: r.stream, format: 'ogg', contentLength: r.size || undefined, cleanup: r.cleanup };
             } catch (e: any) {
                 lastErr = e;
+                if (/drm_migrated/i.test(e?.message ?? '')) {
+                    noteAccountEvidence('spotify', SPOTIFY_VIRTUAL_ACCOUNT, { fullAudio: 'blocked' });
+                }
                 if (/premium_required|drm_migrated/i.test(e?.message ?? '')) throw e;
             }
         }
