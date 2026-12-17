@@ -229,32 +229,35 @@ async function probeSpotifyEvidence(redisOAuth: string | null): Promise<string |
         // Treat it as probe material too; otherwise the session is shown as a
         // permanently unverified virtual account even when it is healthy.
         const envParsed = parseJsonObject(process.env.SPOTIFY_SESSION_JSON);
-        if (envParsed) materials.push(envParsed);
+        if (envParsed) materials.push({ creds: envParsed });
         const redisParsed = parseJsonObject(redisOAuth);
-        if (redisParsed) materials.push(redisParsed);
+        if (redisParsed) {
+            materials.push({
+                creds: redisParsed,
+                persist: async (merged: any) => {
+                    const { kvSet } = await import('./queue');
+                    await kvSet('session:spotify-oauth', JSON.stringify(merged));
+                }
+            });
+        }
         const dataDir = path.join(process.cwd(), 'data');
         for (const file of fs.existsSync(dataDir) ? fs.readdirSync(dataDir).filter((f) => /^spotify-oauth-.*\.json$/.test(f)).slice(0, 2) : []) {
             try {
                 const parsed = parseJsonObject(fs.readFileSync(path.join(dataDir, file), 'utf-8'));
-                if (parsed) materials.push(parsed);
+                if (parsed) {
+                    materials.push({
+                        creds: parsed,
+                        persist: async (merged: any) => {
+                            fs.writeFileSync(path.join(dataDir, file), JSON.stringify(merged, null, 2));
+                        }
+                    });
+                }
             } catch {}
         }
-        for (const creds of materials.slice(0, 2)) {
+        const { spotifyOauthAccessToken } = await import('./spotify-oauth');
+        for (const material of materials.slice(0, 2)) {
             try {
-                let accessToken = String(creds.access_token ?? '');
-                const expiresAt = Number(creds.expires_at ?? 0) * 1000;
-                if ((!accessToken || expiresAt < Date.now() + 60_000) && creds.refresh_token && creds.client_id) {
-                    const refreshed = await axios.post(
-                        'https://accounts.spotify.com/api/token',
-                        new URLSearchParams({
-                            grant_type: 'refresh_token',
-                            client_id: String(creds.client_id),
-                            refresh_token: String(creds.refresh_token)
-                        }).toString(),
-                        { headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, timeout: 6500 }
-                    );
-                    accessToken = String(refreshed.data?.access_token ?? accessToken);
-                }
+                const accessToken = await spotifyOauthAccessToken(material.creds ?? {}, material.persist);
                 if (!accessToken) continue;
                 const me = await axios.get('https://api.spotify.com/v1/me', { headers: { Authorization: `Bearer ${accessToken}` }, timeout: 6500 });
                 const product = String(me.data?.product ?? '').toLowerCase();

@@ -89,24 +89,12 @@ const spotifyProbe: ProbeState<SpotifySessionView['identity']> = { at: 0, value:
 const tidalProbe: ProbeState<TidalSessionView['identity']> = { at: 0, value: null, error: null, inFlight: false };
 const IDENTITY_TTL_MS = 10 * 60 * 1000;
 
-async function probeSpotifyIdentityLive(oauthMaterials: any[]): Promise<NonNullable<SpotifySessionView['identity']>> {
+async function probeSpotifyIdentityLive(oauthMaterials: { creds: any; persist?: (merged: any) => Promise<void> }[]): Promise<NonNullable<SpotifySessionView['identity']>> {
     let lastError = 'no usable oauth material';
-    for (const creds of oauthMaterials.slice(0, 2)) {
+    const { spotifyOauthAccessToken } = await import('./spotify-oauth');
+    for (const material of oauthMaterials.slice(0, 2)) {
         try {
-            let accessToken = String(creds?.access_token ?? '');
-            const expiresAt = Number(creds?.expires_at ?? 0) * 1000;
-            if ((!accessToken || expiresAt < Date.now() + 60_000) && creds?.refresh_token && creds?.client_id) {
-                const refreshed = await axios.post(
-                    'https://accounts.spotify.com/api/token',
-                    new URLSearchParams({
-                        grant_type: 'refresh_token',
-                        client_id: String(creds.client_id),
-                        refresh_token: String(creds.refresh_token)
-                    }).toString(),
-                    { headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, timeout: 6500 }
-                );
-                accessToken = String(refreshed.data?.access_token ?? accessToken);
-            }
+            const accessToken = await spotifyOauthAccessToken(material.creds ?? {}, material.persist);
             if (!accessToken) {
                 lastError = 'no access token in oauth material';
                 continue;
@@ -228,15 +216,34 @@ export async function sessionOverview(): Promise<SessionOverview> {
     const sessionBlobs = [parseJson(redisSession), envSession, ...sessionFiles.slice(0, 2).map(readDataJson)].filter(Boolean);
     const username = sessionBlobs.map((b) => (b?.username ? String(b.username) : null)).find(Boolean) ?? null;
 
-    const oauthMaterials: any[] = [];
+    // Materials carry their own rotation persistence: Spotify invalidates a
+    // refresh token the moment it is used, so a probe that refreshes without
+    // writing the rotated replacement back would burn the chain. Env-provided
+    // material cannot persist — inherent to env configuration.
+    const oauthMaterials: { creds: any; persist?: (merged: any) => Promise<void> }[] = [];
     const redisOAuthParsed = parseJson(redisOAuth);
-    if (redisOAuthParsed) oauthMaterials.push(redisOAuthParsed);
-    if (envSession?.refresh_token) oauthMaterials.push(envSession);
+    if (redisOAuthParsed) {
+        oauthMaterials.push({
+            creds: redisOAuthParsed,
+            persist: async (merged) => {
+                const { kvSet } = await import('./queue');
+                await kvSet('session:spotify-oauth', JSON.stringify(merged));
+            }
+        });
+    }
+    if (envSession?.refresh_token) oauthMaterials.push({ creds: envSession });
     for (const file of oauthFiles.slice(0, 2)) {
         const parsed = readDataJson(file);
-        if (parsed) oauthMaterials.push(parsed);
+        if (parsed) {
+            oauthMaterials.push({
+                creds: parsed,
+                persist: async (merged) => {
+                    fs.writeFileSync(path.join(process.cwd(), 'data', file), JSON.stringify(merged, null, 2));
+                }
+            });
+        }
     }
-    const oauthPrimary = oauthMaterials[0] ?? null;
+    const oauthPrimary = oauthMaterials[0]?.creds ?? null;
 
     // ---- tidal ----
     const { getSetting } = await import('./token-pool');
