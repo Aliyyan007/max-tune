@@ -79,6 +79,25 @@ def load_stream(session, track, quality_name):
     except Exception as e:
         msg = str(e) or type(e).__name__
         if 'audio key' in msg.lower() or 'premium' in msg.lower():
+            # Key denial has two distinct causes with identical wire symptoms.
+            # Free accounts never receive keys — but Spotify is also migrating
+            # accounts group-by-group to the newer PlayPlay DRM scheme, after
+            # which the legacy key request is refused (error code 1) even for
+            # premium accounts. The session's own user attributes distinguish
+            # the two, and the distinction decides whether reconnecting or a
+            # different account could ever help.
+            tier = None
+            try:
+                tier = session.get_user_attribute('type')
+            except Exception:
+                pass
+            if tier and str(tier).lower() not in ('', 'free'):
+                raise RuntimeError(
+                    'drm_migrated: Spotify moved this %s account to its newer PlayPlay '
+                    'DRM scheme — the legacy audio-key protocol is refused server-side '
+                    'for every track regardless of tier. There is no known workaround; '
+                    'only accounts not yet migrated can still serve full audio' % tier
+                )
             raise RuntimeError('premium_required: Spotify denies audio keys to free accounts')
         raise
 

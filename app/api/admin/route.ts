@@ -112,10 +112,20 @@ export async function POST(request: NextRequest) {
             case 'list':
                 data = { tokens: admin.list() };
                 break;
-            case 'add':
+            case 'add': {
                 if (!platform || !token) throw new Error('platform + token required');
-                data = admin.add(String(platform), String(token).trim(), label ? String(label) : undefined);
+                const trimmed = String(token).trim();
+                data = admin.add(String(platform), trimmed, label ? String(label) : undefined);
+                if (data?.success) {
+                    // Classify the new account immediately — tier/region evidence decides
+                    // rotation priority, and waiting for the hourly batch probe would let a
+                    // free-tier account rotate as an equal candidate in the meantime.
+                    import('@/lib/account-status')
+                        .then((m) => m.probePoolEntry(String(platform), trimmed))
+                        .catch(() => {});
+                }
                 break;
+            }
             case 'remove':
                 if (!platform || !token) throw new Error('platform + token required');
                 data = admin.remove(String(platform), String(token));

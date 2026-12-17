@@ -462,3 +462,72 @@ function probeResultNotes() {
 export function __recordAccountProbeNotes(notes: string[]) {
     lastProbeNotes = notes;
 }
+
+// Targeted single-account probe fired when an admin adds a pool token. Without
+// it a newly added free-tier account rotates as tier-unknown — equal priority
+// with premium accounts — until the hourly batch probe or real download
+// evidence classifies it, which is exactly the wrong behavior the pool's
+// premium-first ordering exists to prevent. Mirrors the hourly batch probes;
+// probeless platforms (spotify metadata entries, amazon) classify through
+// download evidence as before.
+export async function probePoolEntry(platform: string, token: string): Promise<void> {
+    const p = String(platform ?? '');
+    try {
+        if (p === 'deezer') {
+            const { getSession } = await import('./platforms/deezer');
+            const session = await getSession(token);
+            const evidence = {
+                region: session.country,
+                tier: (session.webLossless || session.webHq ? 'premium' : 'free') as 'premium' | 'free',
+                invalid: false
+            };
+            noteStatusEvidence(p, token, evidence);
+            annotateToken(p, token, {
+                ...evidence,
+                tierLabel: session.webLossless ? 'Deezer Premium/HiFi (lossless)' : session.webHq ? 'Deezer Premium (HQ)' : 'Deezer Free (full MP3 where licensed)'
+            });
+        } else if (p === 'tidal') {
+            const { annotateTidalAccount, getTidalSession } = await import('./platforms/tidal');
+            const ctx = { tokens: { tidalToken: token } as Record<string, string> };
+            const session = await getTidalSession(ctx as any);
+            const tok = ctx.tokens.tidalToken;
+            if (!tok) return;
+            const meta = await annotateTidalAccount(tok, session.countryCode, session.userId);
+            noteStatusEvidence(p, tok, { region: meta.region, tier: meta.tier ?? 'unknown', invalid: false });
+        } else if (p === 'apple') {
+            const { probeAppleAccount } = await import('./platforms/apple');
+            const account = await probeAppleAccount(token);
+            const evidence = {
+                region: account.storefront,
+                tier: (account.active ? 'premium' : 'free') as 'premium' | 'free',
+                invalid: false
+            };
+            noteStatusEvidence(p, token, evidence);
+            annotateToken(p, token, { ...evidence, tierLabel: account.active ? 'Apple Music subscription active' : 'Apple Music subscription inactive/free' });
+        } else if (p === 'qobuz') {
+            if (!process.env.QOBUZ_APP_ID || !process.env.QOBUZ_SECRET || !process.env.QOBUZ_API_BASE) return;
+            const timestamp = Math.floor(Date.now() / 1000).toString();
+            const sig = createHash('md5').update(`userget${timestamp}${process.env.QOBUZ_SECRET}`).digest('hex');
+            const res = await axios.get(`${process.env.QOBUZ_API_BASE}user/get`, {
+                params: { app_id: process.env.QOBUZ_APP_ID, request_ts: timestamp, request_sig: sig },
+                headers: { 'x-app-id': process.env.QOBUZ_APP_ID, 'x-user-auth-token': token },
+                timeout: 6500
+            });
+            const user = res.data?.user ?? res.data ?? {};
+            const credential = user.credential ?? {};
+            const subscription = user.subscription ?? {};
+            const label = `${subscription.offer ?? ''} ${credential.label ?? ''} ${credential.description ?? ''}`;
+            const hasEntitlementParameters = !!credential.parameters && (typeof credential.parameters !== 'object' || Object.keys(credential.parameters).length > 0);
+            const premium = hasEntitlementParameters || /studio|sublime|hi-?res|lossless/i.test(label);
+            const evidence = {
+                region: String(user.country_code ?? user.zone ?? user.country ?? '').toUpperCase() || undefined,
+                tier: (premium ? 'premium' : 'free') as 'premium' | 'free',
+                invalid: false
+            };
+            noteStatusEvidence(p, token, evidence);
+            annotateToken(p, token, { ...evidence, tierLabel: `Qobuz ${subscription.offer ?? credential.label ?? (premium ? 'paid plan' : 'free/restricted plan')}` });
+        }
+    } catch (e) {
+        noteAuthFailureEvidence(p, token, e);
+    }
+}

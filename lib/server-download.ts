@@ -806,7 +806,7 @@ async function rawProduce(source: string, trackId: string, spec: DownloadSpec, c
                 return { stream: r.stream, format: 'ogg', contentLength: r.size || undefined, cleanup: r.cleanup };
             } catch (e: any) {
                 lastErr = e;
-                if (/premium_required/i.test(e?.message ?? '')) throw e;
+                if (/premium_required|drm_migrated/i.test(e?.message ?? '')) throw e;
             }
         }
         throw lastErr ?? new Error('spotify download failed');

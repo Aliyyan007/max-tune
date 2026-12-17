@@ -554,7 +554,7 @@ export async function downloadSpotifyNative(trackId: string, quality: 'normal' |
         } catch (e: any) {
             lastErr = e;
             console.warn(`[spotify-daemon] attempt ${attempt} quality=${quality}: ${e?.message ?? e}`);
-            if (/BadCredentials|no_credentials|premium_required|bad_track_id|not connected/i.test(e?.message ?? '')) throw e;
+            if (/BadCredentials|no_credentials|premium_required|drm_migrated|bad_track_id|not connected/i.test(e?.message ?? '')) throw e;
             if (attempt < SPOTIFY_ATTEMPTS) await sleep(2000 * attempt);
         }
     }
@@ -574,7 +574,7 @@ export async function streamSpotifyNative(
             return await spotifyDaemon.requestStream(trackId, quality, signal);
         } catch (e: any) {
             lastErr = e;
-            if (/BadCredentials|no_credentials|premium_required|bad_track_id|not connected/i.test(e?.message ?? '')) throw e;
+            if (/BadCredentials|no_credentials|premium_required|drm_migrated|bad_track_id|not connected/i.test(e?.message ?? '')) throw e;
             if (attempt < SPOTIFY_ATTEMPTS) await sleep(1500 * attempt);
         }
     }
