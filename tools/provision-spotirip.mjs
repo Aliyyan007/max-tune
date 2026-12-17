@@ -41,6 +41,91 @@ const PINNED = {
     }
 };
 
+// The release binary is built on a very new distro and hard-requires glibc
+// symbols up to 2.38/2.40 (the __isoc23 family) — older-but-common server
+// glibcs (Ubuntu 22.04 = 2.35, Render native included) cannot even start it.
+// The binary links ONLY libc.so.6, so the standard fix is small and
+// deterministic: bundle a newer libc + its matching loader from a pinned
+// Debian snapshot (permanent URL) and invoke through it. Only provisioned
+// when the direct --version smoke test fails — modern hosts never pay for it.
+const GLIBC_RT = {
+    url: 'https://snapshot.debian.org/archive/debian/20241201T130233Z/pool/main/g/glibc/libc6_2.40-4_amd64.deb',
+    sha256: '44bc6c9b94ef706a3979f90afabd1ab4b182092e662c4e93b3384cc0f2bf2fbb',
+    dir: 'spotirip-rt',
+    // Merged-usr layout (verified against the published libc6 file list):
+    // the real loader + libc both live in usr/lib/x86_64-linux-gnu — the
+    // usr/lib64 entry is only a symlink. Invoke the real file.
+    loader: 'usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2',
+    libpath: 'usr/lib/x86_64-linux-gnu'
+};
+
+// .deb = ar archive of tar members. ar is a trivial fixed-header format —
+// parsing it here avoids depending on binutils being installed in the build
+// environment. Returns the data.tar.* member bytes.
+function extractArMember(buf, prefix) {
+    if (buf.subarray(0, 8).toString('latin1') !== '!<arch>\n') throw new Error('not an ar archive');
+    let off = 8;
+    while (off + 60 <= buf.length) {
+        const name = buf.subarray(off, off + 16).toString('latin1').trim();
+        const size = parseInt(buf.subarray(off + 48, off + 58).toString('latin1').trim(), 10);
+        if (!Number.isFinite(size)) throw new Error('corrupt ar header');
+        if (name.startsWith(prefix)) return buf.subarray(off + 60, off + 60 + size);
+        off += 60 + size + (size % 2);
+    }
+    throw new Error(`no ${prefix}* member in archive`);
+}
+
+function tryRun(cmd, args) {
+    try {
+        const out = execFileSync(cmd, args, { stdio: 'pipe', timeout: 15000 }).toString().trim();
+        return { ok: true, out };
+    } catch (e) {
+        const stderr = e.stderr?.toString().trim().split('\n')[0] ?? '';
+        return { ok: false, err: stderr || e.message?.split('\n')[0] };
+    }
+}
+
+// Download the pinned libc6 deb, extract its data member into bin/spotirip-rt/
+// (preserving the lib/lib64 symlink layout), and verify the binary actually
+// starts when invoked through the bundled loader. Writes a READY marker the
+// runtime harness keys on — without it the lane stays direct-only.
+async function provisionGlibcRuntime(binDir, target) {
+    const rtDir = path.join(binDir, GLIBC_RT.dir);
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'spotirip-rt-'));
+    try {
+        const debPath = path.join(tmp, 'libc6.deb');
+        log(`fetching glibc runtime from pinned debian snapshot`);
+        const buf = await download(GLIBC_RT.url, debPath);
+        const digest = sha256(buf);
+        if (digest !== GLIBC_RT.sha256) {
+            throw new Error(`libc6 sha256 mismatch: got ${digest}, want ${GLIBC_RT.sha256}`);
+        }
+        const dataTar = extractArMember(buf, 'data.tar');
+        const dataPath = path.join(tmp, 'data.tar.xz');
+        fs.writeFileSync(dataPath, dataTar);
+        fs.rmSync(rtDir, { recursive: true, force: true });
+        fs.mkdirSync(rtDir, { recursive: true });
+        const tar = findTar();
+        execFileSync(tar, ['-xf', dataPath, '-C', rtDir], { stdio: 'pipe' });
+        const loader = path.join(rtDir, GLIBC_RT.loader);
+        if (!fs.existsSync(loader)) throw new Error(`loader missing after extraction: ${GLIBC_RT.loader}`);
+        fs.chmodSync(loader, 0o755);
+        const libpath = path.join(rtDir, GLIBC_RT.libpath);
+        const viaLoader = tryRun(loader, ['--library-path', libpath, target, '--version']);
+        if (!viaLoader.ok) {
+            log(`WARNING: bundled-loader smoke also failed (${viaLoader.err}) — the PlayPlay lane will be unavailable here`);
+            fs.rmSync(rtDir, { recursive: true, force: true });
+            return;
+        }
+        fs.writeFileSync(path.join(rtDir, 'READY'), viaLoader.out);
+        log(`installed ${path.basename(target)} with bundled glibc runtime — ${viaLoader.out}`);
+    } finally {
+        try {
+            fs.rmSync(tmp, { recursive: true, force: true });
+        } catch {}
+    }
+}
+
 function log(msg) {
     console.log(`[provision:spotirip] ${msg}`);
 }
@@ -118,13 +203,17 @@ async function main() {
             if (fs.existsSync(src)) fs.copyFileSync(src, path.join(noticesDir, doc));
         }
 
-        // Smoke test: a musl/alpine host without gcompat cannot even start the
-        // CGo binary — better to learn that here than inside a download job.
-        try {
-            const out = execFileSync(target, ['--version'], { stdio: 'pipe', timeout: 15000 }).toString().trim();
-            log(`installed ${spec.binary} — ${out}`);
-        } catch (e) {
-            log(`WARNING: binary installed but --version failed (${e.message?.split('\n')[0]}) — on alpine/musl hosts install gcompat + libstdc++`);
+        // Smoke test: better to learn the binary cannot start here than inside
+        // a download job. On linux, a glibc-version failure is recoverable —
+        // provision the pinned runtime and re-test through its loader.
+        const direct = tryRun(target, ['--version']);
+        if (direct.ok) {
+            log(`installed ${spec.binary} — ${direct.out}`);
+        } else if (process.platform === 'linux' && process.arch === 'x64') {
+            log(`direct --version failed (${direct.err}) — provisioning bundled glibc runtime`);
+            await provisionGlibcRuntime(binDir, target);
+        } else {
+            log(`WARNING: binary installed but --version failed (${direct.err}) — the PlayPlay lane will be unavailable here`);
         }
     } finally {
         try {

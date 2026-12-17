@@ -161,6 +161,26 @@ export function spotiripBin(): string | null {
     return null;
 }
 
+// The release binary hard-requires glibc 2.38+ symbols; hosts with older
+// glibc (Render native = Ubuntu 22.04/2.35) cannot exec it directly. When
+// provisioning detected that, it installed a pinned glibc runtime into
+// bin/spotirip-rt/ with a READY marker — the binary must then be invoked
+// through the bundled loader. Loader + libc versions are a matched pair from
+// the same deb; mixing system loader with newer libc would crash.
+function spotiripInvocation(bin: string): { cmd: string; preArgs: string[] } {
+    if (process.platform === 'linux') {
+        for (const base of [path.join(process.cwd(), 'bin'), '/app/bin']) {
+            const rt = path.join(base, 'spotirip-rt');
+            const libdir = path.join(rt, 'usr', 'lib', 'x86_64-linux-gnu');
+            const loader = path.join(libdir, 'ld-linux-x86-64.so.2');
+            if (fs.existsSync(path.join(rt, 'READY')) && fs.existsSync(loader)) {
+                return { cmd: loader, preArgs: ['--library-path', libdir, bin] };
+            }
+        }
+    }
+    return { cmd: bin, preArgs: [] };
+}
+
 // The tool's credential file is go-librespot's stored-credentials shape
 // ({username, data:<b64>, device_id}) — `data` is the same reusable-credentials
 // byte string the librespot-python session blob carries under `credentials`.
@@ -231,10 +251,12 @@ export async function downloadSpotifyViaSpotirip(trackId: string): Promise<Spoti
     // parallel PlayPlay license requests, which is exactly the pattern
     // Spotify's per-account rate limiting (429) punishes. One download at a
     // time per process keeps the lane under the enforcement radar.
+    const invocation = spotiripInvocation(bin);
     const { out, err, code } = await withLibrespotLock(() =>
         runNativeToolFull(
-            bin,
+            invocation.cmd,
             [
+                ...invocation.preArgs,
                 '--credentials', creds,
                 '-o', outDir,
                 '--output-template', 'audio.{ext}',
