@@ -254,7 +254,7 @@ async function playplayProxyEnv(): Promise<{ env: Record<string, string>; cleanu
     const child = spawn(PY_BIN, [
         path.join(process.cwd(), 'tools', 'spotify-pp-proxy.py'),
         '--token-file', tokenFile, '--cert-dir', certDir,
-    ], { env: { ...process.env, ...PY_ENV }, windowsHide: true });
+    ], { env: { ...process.env, ...PY_ENV }, windowsHide: true, stdio: ['ignore', 'pipe', 'ignore'] });
     const ready = await new Promise<{ port: number; ca: string; bundle: string } | null>((resolve) => {
         let buf = '';
         const done = (v: { port: number; ca: string; bundle: string } | null) => {
