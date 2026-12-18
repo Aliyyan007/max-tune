@@ -167,6 +167,21 @@ async function main() {
         log(`no prebuilt SpotiRip release for ${key} — the PlayPlay lane will be unavailable (linux/windows x64 only)`);
         return;
     }
+    // Optional client-identity override: SPOTIRIP_CLIENT_JSON carries a JSON
+    // object {client_version, app_version, playplay_version, token} for a fresh
+    // (version, token) pair. It is written to data/playplay-client.json; the
+    // lane patches the embedded blob inside the binary before the next run.
+    if (process.env.SPOTIRIP_CLIENT_JSON?.trim()) {
+        const meta = JSON.parse(process.env.SPOTIRIP_CLIENT_JSON);
+        if (!meta.client_version || !meta.app_version || meta.playplay_version == null || !meta.token) {
+            throw new Error('SPOTIRIP_CLIENT_JSON must contain client_version, app_version, playplay_version, token');
+        }
+        const dataDir = path.join(ROOT, 'data');
+        fs.mkdirSync(dataDir, { recursive: true });
+        fs.writeFileSync(path.join(dataDir, 'playplay-client.json'), JSON.stringify(meta, null, 2) + '\n');
+        log('wrote data/playplay-client.json — the lane will patch the embedded client.json on next run');
+    }
+
     const binDir = path.join(ROOT, 'bin');
     const target = path.join(binDir, spec.binary);
     if (fs.existsSync(target) && process.env.SPOTIRIP_FORCE !== '1') {

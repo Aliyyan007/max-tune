@@ -13,6 +13,7 @@ import { probeAudioStreamInfo, appleQualityLabel, type AudioStreamInfo } from '@
 import { tryAcquireWrapperLease, type WrapperLease } from '@/lib/apple-wrapper-registry';
 import { fetchWrapperJson, openWrapperProxy, type AppleWrapperEndpoint, type WrapperProxyHandle } from '@/lib/apple-wrapper-client';
 import { AccountCapacityError, accountCapacityPollMs } from '@/lib/account-scheduler';
+import { applySpotiripClientOverride } from '@/lib/spotirip-client-meta';
 import { DownloadError } from '@/lib/platforms/types';
 
 export type NativeResult = { file: string; size: number; format: string; media?: AudioStreamInfo };
@@ -252,8 +253,17 @@ export async function downloadSpotifyViaSpotirip(trackId: string): Promise<Spoti
     // Spotify's per-account rate limiting (429) punishes. One download at a
     // time per process keeps the lane under the enforcement radar.
     const invocation = spotiripInvocation(bin);
-    const { out, err, code } = await withLibrespotLock(() =>
-        runNativeToolFull(
+    const { out, err, code } = await withLibrespotLock(() => {
+        // A data/playplay-client.json override rewrites the embedded
+        // (version, token) pair inside the binary before it runs — this is how
+        // a fresh pair ships when Spotify burns the embedded one, without
+        // waiting for an upstream release. Runs inside the lane lock so no
+        // concurrent spawn can observe the binary mid-patch.
+        const override = applySpotiripClientOverride(process.cwd(), bin);
+        if (override === 'applied') {
+            console.log('[spotirip] applied client.json override from data/playplay-client.json');
+        }
+        return runNativeToolFull(
             invocation.cmd,
             [
                 ...invocation.preArgs,
@@ -267,8 +277,8 @@ export async function downloadSpotifyViaSpotirip(trackId: string): Promise<Spoti
             ],
             env,
             SPOTIRIP_TIMEOUT_MS
-        )
-    );
+        );
+    });
     let produced: string | null = null;
     try {
         produced = fs.readdirSync(outDir).find((f) => /^audio\.(flac|ogg|mp4|m4a)$/i.test(f)) ?? null;
@@ -433,6 +443,19 @@ export async function hydrateSessionsFromRedis(force = false): Promise<void> {
                 fs.rmSync(playplayPath, { force: true });
             } catch {}
         }
+        // PlayPlay client-identity override ((version, token) pair) — shipped
+        // through kv so it propagates to both services; the lane patches the
+        // binary's embedded client.json on next run.
+        try {
+            const metaShared = await kvGet('session:spotify-playplay-client');
+            if (metaShared) {
+                const metaPath = path.join(dir, 'playplay-client.json');
+                if (!fs.existsSync(metaPath) || fs.readFileSync(metaPath, 'utf-8') !== metaShared) {
+                    fs.mkdirSync(dir, { recursive: true });
+                    fs.writeFileSync(metaPath, metaShared, { mode: 0o600 });
+                }
+            }
+        } catch {}
         const amazonPath = path.join(dir, 'amazon-session.json');
         const amazonShared = await kvGet('session:amazon');
         if (amazonShared) {

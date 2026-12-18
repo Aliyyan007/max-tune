@@ -84,6 +84,23 @@ Max Tune is Aliyyan's substantial multi-platform evolution of the original Qobuz
      license requests on one account are the 429 trigger. Note the binary is
      CGo/glibc-linked: musl images need `gcompat + libstdc++` (worker
      Dockerfile already installs them).
+     **Client-identity override**: the embedded (version, token) pair inside the
+     binary burns in waves. `data/playplay-client.json`
+     ({client_version, app_version, playplay_version, token}) hex-patches that
+     blob in place before each run (`lib/spotirip-client-meta.ts`, applied
+     inside the lane lock). Ship a new pair via admin action
+     `import-playplay-client`, kv `session:spotify-playplay-client`, or
+     `SPOTIRIP_CLIENT_JSON` env at provision time — no release needed.
+     `tools/probe-playplay.mjs` probes any candidate triple against the live
+     endpoint (403 empty = refused, 403+`0803` = burned token, 500 = invalid,
+     200 = granted).
+  3. **Widevine lane (standby)** — `tools/spotify-widevine.py`: the web
+     player's own acquisition path (track-playback → file_ids_mp4 →
+     storage-resolve → synthesized PSSH → widevine-license → ffmpeg
+     `-decryption_key`), producing real AAC 256 on premium. Blocked only on a
+     Spotify-accepted .wvd in `data/spotify-device.wvd` — the Amazon
+     emulator-extracted device is refused (403). Wire in when a real-device
+     (KeyDive) .wvd is supplied.
   2. **Legacy lane** — persistent librespot daemon
      (`tools/spotify-native.py --daemon` + `SpotifyDaemon`) — session stays
      warm; per-track cost is just the CDN fetch. Still serves accounts Spotify

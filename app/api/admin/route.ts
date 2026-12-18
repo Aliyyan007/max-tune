@@ -207,6 +207,23 @@ export async function POST(request: NextRequest) {
                 data = { imported: true, username: parsed.username };
                 break;
             }
+            case 'import-playplay-client': {
+                // Ship a fresh (version, token) pair without waiting for an
+                // upstream SpotiRip release: stores data/playplay-client.json;
+                // the lane hex-patches the embedded client.json blob inside
+                // the binary before the next run. Deleting the file reverts to
+                // the embedded pair.
+                const raw = body?.session ?? value;
+                if (!raw) throw new Error('client meta required');
+                const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+                const { normalizeClientMeta, writeSpotiripOverride } = await import('@/lib/spotirip-client-meta');
+                const meta = normalizeClientMeta(parsed);
+                writeSpotiripOverride(process.cwd(), meta);
+                const { kvSet } = await import('@/lib/queue');
+                await kvSet('session:spotify-playplay-client', JSON.stringify(meta));
+                data = { imported: true, client_version: meta.client_version, token: `${meta.token.slice(0, 8)}…` };
+                break;
+            }
             case 'report-status': {
                 const id = String(body?.id ?? '');
                 const status = String(body?.status ?? '');
