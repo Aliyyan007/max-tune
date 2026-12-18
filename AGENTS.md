@@ -77,6 +77,19 @@ Max Tune is Aliyyan's substantial multi-platform evolution of the original Qobuz
      license` → storage-resolve → `ffmpeg -decryption_key` → full decode scan
      (decoy keys demux fine — only decoding exposes them). Premium sessions
      serve fmt 11 (256k AAC, full track); free sessions serve fmt 10 (128k).
+     **Lossless**: FLAC entries (fmt 22 = 24-bit, 17 = 16-bit ~700kbps) live
+     in a SEPARATE manifest — `track-playback/v1/media/...?manifestFileFormat=
+     file_ids_mp4flac` (the dealer-pushed manifest never carries them). The
+     account IS lossless-eligible (entries + CDN download both work) but the
+     license service grants FLAC keys ONLY to L1-certified devices — every
+     L3 WVD gets a bare 403 (verified across 40+ devices). The tool probes
+     FLAC first, falls back to AAC with a `note` field in its result, and
+     automatically produces real `.flac` the moment an L1 `spotify-device.wvd`
+     is supplied. FLAC file PSSHs come from the file's moov box, not the
+     seektable — the tool Range-fetches the head for it before paying the
+     full download. CDN fetches must send a browser UA (Python-urllib is
+     403'd). OGG Vorbis is unreachable regardless — the legacy AP audiokey
+     is dead on migrated accounts and PlayPlay tokens are burned.
      Inputs: `data/spdc-web-session.json` (`{sp_dc, sp_t, account}` — named
      without the `spotify-` prefix so the librespot cred scan ignores it; from
      env `SPOTIFY_WEB_SESSION_JSON`, Redis `session:spotify-web`, or admin

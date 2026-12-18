@@ -1,8 +1,18 @@
 """
 Spotify Widevine audio lane (web-player class session).
 
-Downloads a track's encrypted MP4 (AAC 256 premium / 128 free) and decrypts it
-with a Widevine license — the exact acquisition path the web player uses.
+Downloads a track's encrypted MP4 and decrypts it with a Widevine license —
+the exact acquisition path the web player uses.
+
+Formats (lossless first when the device cert allows):
+  fmt 22  FLAC 24-bit in MP4   (lossless; needs L1-certified .wvd)
+  fmt 17  FLAC 16-bit in MP4   (lossless; needs L1-certified .wvd)
+  fmt 11  AAC 256              (premium, L3 ok)
+  fmt 10  AAC 128              (free, L3 ok)
+FLAC file_ids surface via the track-playback media endpoint's
+file_ids_mp4flac manifest (the dealer-pushed manifest never includes them).
+Spotify 403s FLAC licenses to L3 devices — the tool tries FLAC once, reports
+why, and falls back to the best AAC the session entitles.
 
 CRITICAL: the license server serves decoy keys to AP/keymaster-class tokens
 (license 200, key decrypts to garbage). Real keys require a web-player session
@@ -27,7 +37,7 @@ Usage:
     python tools/spotify-widevine.py --track <id> --probe    # statuses only
 """
 
-import argparse, base64, email.utils, glob, hashlib, hmac, json, os, secrets, struct, subprocess, sys, time, urllib.error, urllib.request
+import argparse, base64, email.utils, glob, hashlib, hmac, json, os, re, secrets, struct, subprocess, sys, time, urllib.error, urllib.request
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/143.0.0.0 Safari/537.36"
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -175,16 +185,51 @@ def register_play(web_tok, track_id):
             pass
 
 
-def pick_file_id(manifest):
-    """Best MP4 entry — prefer fmt 11 (AAC 256) then 13/12/10."""
-    entries = []
-    for k in ("file_ids_mp4", "file_ids_mp4_dual"):
-        for e in manifest.get(k) or []:
-            entries.append(e)
-    if not entries:
-        raise SystemExit("manifest has no file_ids_mp4")
-    entries.sort(key=lambda e: -(e.get("bitrate") or 0))
-    return entries[0]["file_id"], str(entries[0]["format"])
+def media_manifest(headers, track_id, fmt):
+    """Direct playback manifest — the dealer-pushed manifest only ever carries
+    file_ids_mp4/file_ids_mp4_dual; FLAC entries (fmt 16/17 mp4flac, 22 for
+    24-bit) only surface through this endpoint with the right manifestFileFormat."""
+    st, raw, _ = http(
+        f"https://gue1-spclient.spotify.com/track-playback/v1/media/spotify:track:{track_id}"
+        f"?manifestFileFormat={fmt}", headers, timeout=30)
+    if st != 200:
+        return None
+    try:
+        media = json.loads(raw).get("media") or {}
+        item = media[next(iter(media))]["item"]
+        return item.get("manifest") or item
+    except Exception:
+        return None
+
+
+def _boxes(buf, start, end):
+    out, i = [], start
+    while i + 8 <= end:
+        size, typ = struct.unpack(">I4s", buf[i:i + 8])
+        if size == 1:
+            size = struct.unpack(">Q", buf[i + 8:i + 16])[0]; hsz = 16
+        elif size == 0:
+            size = end - i; hsz = 8
+        else:
+            hsz = 8
+        if size < 8:
+            break
+        out.append((typ.decode("latin1"), i + hsz, i + size))
+        i += size
+    return out
+
+
+def pssh_from_file(buf):
+    """Real PSSH box from the encrypted MP4's moov — the seektable carries one
+    for AAC files but NOT for FLAC, so the file is the authoritative source."""
+    for typ, s, e in _boxes(buf, 0, min(len(buf), 1 << 20)):
+        if typ == "pssh":
+            return buf[s - 8:e]
+        if typ == "moov":
+            for t2, s2, e2 in _boxes(buf, s, e):
+                if t2 == "pssh":
+                    return buf[s2 - 8:e2]
+    return None
 
 
 def pssh_for(fid):
@@ -205,10 +250,77 @@ def pssh_for(fid):
     return p.SerializeToString()
 
 
+def attempt_file(entry, auth, cdm, out_base, ext):
+    """resolve -> head-fetch PSSH -> license -> full download -> decrypt -> validate.
+    Returns a result dict, 'refused' (license 4xx — deterministic), or an error
+    string for everything else."""
+    fid, fmt = entry["file_id"], str(entry["format"])
+    st, raw, _ = http(
+        f"https://gue1-spclient.spotify.com/storage-resolve/v2/files/audio/interactive/{fmt}/{fid}"
+        "?version=10000000&product=9&platform=39&alt=json", auth)
+    if st != 200:
+        return f"storage-resolve: {st} {raw[:200]!r}"
+    cdn = json.loads(raw).get("cdnurl") or []
+    if not cdn:
+        return "storage-resolve returned no cdnurl"
+    # moov sits at the head — a small Range pull carries the PSSH box without
+    # paying the full file download before the license is even granted
+    try:
+        req = urllib.request.Request(cdn[0], headers={"User-Agent": UA, "Range": "bytes=0-262143"})
+        head = urllib.request.urlopen(req, timeout=60).read()
+    except Exception as e:
+        return f"cdn head-fetch failed: {e}"
+    pssh = pssh_from_file(head) or pssh_for(fid)
+    from pywidevine import PSSH
+    sid = cdm.open()
+    try:
+        challenge = cdm.get_license_challenge(sid, PSSH(pssh))
+        st, lic, _ = http("https://gue1-spclient.spotify.com/widevine-license/v1/audio/license",
+                          auth, challenge)
+        if st != 200:
+            return "refused" if st in (401, 403) else f"widevine-license: {st}"
+        cdm.parse_license(sid, lic)
+        keys = [k for k in cdm.get_keys(sid) if k.type == "CONTENT"]
+    finally:
+        cdm.close(sid)
+    if not keys:
+        return "license returned no CONTENT key"
+    key_hex = keys[0].key.hex()
+    try:
+        req = urllib.request.Request(cdn[0], headers={"User-Agent": UA})
+        enc = urllib.request.urlopen(req, timeout=300).read()
+    except Exception as e:
+        return f"cdn download failed: {e}"
+    enc_path = out_base + f".{fmt}.enc"
+    out_path = f"{out_base}.{ext}"
+    with open(enc_path, "wb") as f:
+        f.write(enc)
+    try:
+        ffmpeg = subprocess.run(
+            ["ffmpeg", "-y", "-decryption_key", key_hex, "-i", enc_path, "-c", "copy", out_path],
+            capture_output=True, text=True)
+        if ffmpeg.returncode != 0:
+            return f"ffmpeg decrypt failed: {ffmpeg.stderr[-400:]}"
+        # Decoy keys demux fine (valid container) but the frames are garbage —
+        # only a decode scan distinguishes them.
+        scan = subprocess.run(
+            ["ffmpeg", "-v", "error", "-xerror", "-i", out_path, "-f", "null", os.devnull],
+            capture_output=True, text=True)
+        if scan.returncode != 0 or scan.stderr.strip():
+            return "decrypt/decode produced invalid audio — decoy key?"
+        return {"file": out_path, "size": os.path.getsize(out_path), "format": ext,
+                "file_id": fid, "format_id": fmt, "bitrate": entry.get("bitrate")}
+    finally:
+        try:
+            os.unlink(enc_path)
+        except OSError:
+            pass
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--track", required=True, help="spotify track id (base62)")
-    ap.add_argument("--out", default=None, help="output .m4a path")
+    ap.add_argument("--out", default=None, help="output base path — real ext (.flac/.m4a) appended")
     ap.add_argument("--probe", action="store_true", help="report statuses, don't download")
     ap.add_argument("--wvd", default=None)
     args = ap.parse_args()
@@ -218,13 +330,17 @@ def main() -> int:
     print("web token ok", file=sys.stderr)
 
     manifest, _dev = register_play(web_tok, args.track)
-    fid, fmt = pick_file_id(manifest)
-    br = next((e.get("bitrate") for k in ("file_ids_mp4", "file_ids_mp4_dual")
-               for e in manifest.get(k) or [] if e.get("file_id") == fid), None)
-    print(f"file_id={fid} format={fmt} bitrate={br}", file=sys.stderr)
+    aac_entries = sorted(
+        [e for k in ("file_ids_mp4", "file_ids_mp4_dual") for e in manifest.get(k) or []],
+        key=lambda e: -(e.get("bitrate") or 0))
+    if not aac_entries:
+        raise SystemExit("manifest has no file_ids_mp4")
+    print(f"aac formats: {[(e['format'], e.get('bitrate')) for e in aac_entries]}", file=sys.stderr)
     if args.probe:
         print("probe: token + register-play + manifest ok")
         return 0
+    out_base = args.out or "spotify-wv"
+    out_base = re.sub(r"\.(m4a|flac|mp4|ogg)$", "", out_base, flags=re.I)
 
     ct = client_token(client_id, sess["sp_t"])
     auth = {"authorization": f"Bearer {web_tok}", "client-token": ct, "user-agent": UA,
@@ -237,55 +353,46 @@ def main() -> int:
     if not wvd:
         raise SystemExit("no .wvd in data/ — extract one with KeyDive from a real Android device")
     cdm = Cdm.from_device(Device.load(wvd))
-    sid = cdm.open()
-    challenge = cdm.get_license_challenge(sid, PSSH(pssh_for(fid)))
-    st, lic, _ = http("https://gue1-spclient.spotify.com/widevine-license/v1/audio/license", auth, challenge)
-    if st != 200:
-        cdm.close(sid)
-        raise SystemExit(f"widevine-license: {st}")
-    cdm.parse_license(sid, lic)
-    keys = [k for k in cdm.get_keys(sid) if k.type == "CONTENT"]
-    cdm.close(sid)
-    if not keys:
-        raise SystemExit("license returned no CONTENT key")
-    key_hex = keys[0].key.hex()
+    sec_level = getattr(cdm, "security_level", 3)
 
-    st, raw, _ = http(
-        f"https://gue1-spclient.spotify.com/storage-resolve/v2/files/audio/interactive/{fmt}/{fid}"
-        "?version=10000000&product=9&platform=39&alt=json", auth)
-    if st != 200:
-        raise SystemExit(f"storage-resolve: {st} {raw[:200]!r}")
-    cdn = json.loads(raw).get("cdnurl") or []
-    if not cdn:
-        raise SystemExit("storage-resolve returned no cdnurl")
+    # ── Lossless attempt: file_ids_mp4flac entries (fmt 22 = 24-bit, 17 = 16-bit
+    # mp4flac) exist for lossless-eligible accounts, but Spotify's license
+    # service only grants them to L1-certified devices. An L3 WVD gets a bare
+    # 403 — try it once, then fall through to the AAC ladder. ──
+    flac_note = None
+    flac_entries = []
+    flac_man = media_manifest(auth, args.track, "file_ids_mp4flac")
+    if flac_man:
+        flac_entries = sorted(
+            (flac_man.get("file_ids_mp4flac") or []) + (flac_man.get("file_ids_flac") or []),
+            key=lambda e: -(e.get("bitrate") or 0))
+    for e in flac_entries:
+        result = attempt_file(e, auth, cdm, out_base, "flac")
+        if result == "refused":
+            flac_note = (f"flac license refused (L{sec_level} device — FLAC needs an "
+                         "L1-certified .wvd); served AAC instead")
+            print(f"note: {flac_note}", file=sys.stderr)
+            break  # same gate for every flac entry
+        if isinstance(result, dict):
+            result["note"] = flac_note
+            print(json.dumps(result))
+            return 0
+        # transport/other failure — don't poison the AAC fallback on flac
+        # bookkeeping alone; just record and fall through
+        flac_note = f"flac attempt failed ({result}); served AAC instead"
+        print(f"note: {flac_note}", file=sys.stderr)
+        break
 
-    enc = urllib.request.urlopen(cdn[0], timeout=120).read()
-    enc_path = (args.out or "spotify-wv") + ".enc.mp4"
-    out_path = args.out or "spotify-wv.m4a"
-    with open(enc_path, "wb") as f:
-        f.write(enc)
-    try:
-        ffmpeg = subprocess.run(
-            ["ffmpeg", "-y", "-decryption_key", key_hex, "-i", enc_path, "-c", "copy", out_path],
-            capture_output=True, text=True)
-        if ffmpeg.returncode != 0:
-            raise SystemExit(f"ffmpeg decrypt failed: {ffmpeg.stderr[-400:]}")
-        # Decoy keys demux fine (valid container) but the AAC frames are
-        # garbage — only a decode scan distinguishes them. Exit distinctly so
-        # the caller classifies it as a session regression, not a retryable
-        # transport failure that would reproduce poison forever.
-        scan = subprocess.run(
-            ["ffmpeg", "-v", "error", "-xerror", "-i", out_path, "-f", "null", os.devnull],
-            capture_output=True, text=True)
-        if scan.returncode != 0 or scan.stderr.strip():
-            raise SystemExit("decrypt/decode produced invalid audio — decoy key?")
-        print(json.dumps({"file": out_path, "size": os.path.getsize(out_path), "format": "m4a"}))
-    finally:
-        try:
-            os.unlink(enc_path)
-        except OSError:
-            pass
-    return 0
+    # ── AAC ladder (the pre-lossless path) ──
+    for e in aac_entries:
+        result = attempt_file(e, auth, cdm, out_base, "m4a")
+        if isinstance(result, dict):
+            result["note"] = flac_note
+            print(json.dumps(result))
+            return 0
+        if result != "refused":
+            raise SystemExit(str(result))
+    raise SystemExit("every audio format was refused")
 
 
 if __name__ == "__main__":

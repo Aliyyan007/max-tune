@@ -362,10 +362,13 @@ export async function downloadSpotifyViaWebSession(trackId: string): Promise<Spo
         session = spotifyWebSessionFile();
     }
     if (!session) throw new Error('no_credentials: no Spotify web session — set SPOTIFY_WEB_SESSION_JSON or import session:spotify-web');
-    const outFile = tmpOutPath('spotify-wv', 'm4a');
+    // Base path — the tool appends the extension matching what it actually
+    // produced (.flac when an L1 device licenses lossless, .m4a otherwise).
+    const outBase = path.join(os.tmpdir(), `spotify-wv-${Date.now()}-${crypto.randomBytes(4).toString('hex')}`);
+    let producedPath: string | null = null;
     const cleanup = () => {
         try {
-            fs.rmSync(outFile, { force: true });
+            if (producedPath) fs.rmSync(producedPath, { force: true });
         } catch {}
     };
     let ffmpegDir: string | null = null;
@@ -379,18 +382,18 @@ export async function downloadSpotifyViaWebSession(trackId: string): Promise<Spo
     const { out, err, code } = await withLibrespotLock(() =>
         runNativeToolFull(
             PY_BIN,
-            [path.join(process.cwd(), 'tools', 'spotify-widevine.py'), '--track', trackId, '--out', outFile],
+            [path.join(process.cwd(), 'tools', 'spotify-widevine.py'), '--track', trackId, '--out', outBase],
             env,
             SPOTIFY_WV_TIMEOUT_MS
         )
     );
-    let produced: { file: string; size: number; format: string } | null = null;
+    let produced: { file: string; size: number; format: string; note?: string | null } | null = null;
     try {
         const lines = out.trim().split(/\r?\n/).filter(Boolean);
         const parsed = JSON.parse(lines[lines.length - 1] ?? '');
-        if (parsed?.file && parsed?.size) produced = parsed;
+        if (parsed?.file && parsed?.size && fs.existsSync(parsed.file)) produced = parsed;
     } catch {}
-    if (code !== 0 || !produced || !fs.existsSync(outFile)) {
+    if (code !== 0 || !produced) {
         cleanup();
         const probe = `${err}\n${out}`.slice(-2400);
         const tail = sanitizeToolLog(probe);
@@ -418,7 +421,9 @@ export async function downloadSpotifyViaWebSession(trackId: string): Promise<Spo
         }
         throw new Error(`spotify-widevine failed (exit ${code ?? '?'}): ${tail || 'no output'}`);
     }
-    return { file: outFile, format: 'm4a', size: produced.size, cleanup };
+    producedPath = produced.file;
+    if (produced.note) console.log(`[spotify-wv] ${produced.note}`);
+    return { file: produced.file, format: produced.format === 'flac' ? 'flac' : 'm4a', size: produced.size, cleanup };
 }
 
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
