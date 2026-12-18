@@ -318,6 +318,109 @@ export async function downloadSpotifyViaSpotirip(trackId: string): Promise<Spoti
     return { file, format: ext === 'mp4' ? 'm4a' : ext, size: fs.statSync(file).size, cleanup };
 }
 
+// ---------------------------------------------------------------------------
+// Web-session Widevine lane — tools/spotify-widevine.py. Spotify's license
+// service keys its answer on session class: tokens minted from a real browser
+// session (sp_dc cookie → open.spotify.com/api/token) receive REAL Widevine
+// keys, while AP/librespot-class tokens receive decoy keys that decode to
+// garbage. The tool registers the play over the dealer WebSocket (the
+// web-player's own registration — populates file_ids and keeps the account
+// off the enforcement radar), then licenses + decrypts + decode-validates
+// with pywidevine and data/spotify-device.wvd. Premium sessions serve fmt 11
+// (256k AAC); free sessions serve fmt 10 (128k) — either way a real full
+// track, never a preview.
+const SPOTIFY_WV_TIMEOUT_MS = Math.max(30_000, Number(process.env.SPOTIFY_WV_TIMEOUT_MS ?? 180_000) || 180_000);
+
+export function spotifyWebSessionFile(): string | null {
+    materializeSessions();
+    const p = path.join(process.cwd(), 'data', 'spdc-web-session.json');
+    try {
+        if (!fs.existsSync(p)) return null;
+        const parsed = JSON.parse(fs.readFileSync(p, 'utf-8'));
+        return typeof parsed?.sp_dc === 'string' && parsed.sp_dc.length > 16 ? p : null;
+    } catch {
+        return null;
+    }
+}
+
+export function spotifyWebUsable(): boolean {
+    if (process.env.SPOTIFY_WV === '0' || process.env.SPOTIFY_WV_DISABLED) return false;
+    if (!spotifyWebSessionFile()) return false;
+    const wvd = path.join(process.cwd(), 'data', 'spotify-device.wvd');
+    if (!fs.existsSync(wvd)) return false;
+    return fs.existsSync(path.join(process.cwd(), 'tools', 'spotify-widevine.py'));
+}
+
+// One full-track download through the real web session. Errors carry the
+// same taxonomy as the SpotiRip lane: spotify_transport (retry),
+// spotify_rate_limited (retry later), drm_license_refused (entitlement —
+// deterministic), spotify_web_auth (sp_dc dead — operator must re-login).
+export async function downloadSpotifyViaWebSession(trackId: string): Promise<SpotiripResult> {
+    let session = spotifyWebSessionFile();
+    if (!session) {
+        await hydrateSessionsFromRedis();
+        session = spotifyWebSessionFile();
+    }
+    if (!session) throw new Error('no_credentials: no Spotify web session — set SPOTIFY_WEB_SESSION_JSON or import session:spotify-web');
+    const outFile = tmpOutPath('spotify-wv', 'm4a');
+    const cleanup = () => {
+        try {
+            fs.rmSync(outFile, { force: true });
+        } catch {}
+    };
+    let ffmpegDir: string | null = null;
+    try {
+        ffmpegDir = path.dirname(ffmpegBin());
+    } catch {}
+    const env: Record<string, string> = { ...PY_ENV };
+    if (ffmpegDir) env.PATH = `${ffmpegDir}${path.delimiter}${process.env.PATH ?? ''}`;
+    // Same serialization as every Spotify lane: the registered play and the
+    // license call share one account — parallel bursts invite rate limiting.
+    const { out, err, code } = await withLibrespotLock(() =>
+        runNativeToolFull(
+            PY_BIN,
+            [path.join(process.cwd(), 'tools', 'spotify-widevine.py'), '--track', trackId, '--out', outFile],
+            env,
+            SPOTIFY_WV_TIMEOUT_MS
+        )
+    );
+    let produced: { file: string; size: number; format: string } | null = null;
+    try {
+        const lines = out.trim().split(/\r?\n/).filter(Boolean);
+        const parsed = JSON.parse(lines[lines.length - 1] ?? '');
+        if (parsed?.file && parsed?.size) produced = parsed;
+    } catch {}
+    if (code !== 0 || !produced || !fs.existsSync(outFile)) {
+        cleanup();
+        const probe = `${err}\n${out}`.slice(-2400);
+        const tail = sanitizeToolLog(probe);
+        if (/timed out after|dial tcp|no such host|name or service|i\/o timeout|connection refused|connection reset|EOF|tls handshake|network is unreachable|temporary failure|RemoteDisconnected/i.test(probe)) {
+            throw new DownloadError('network', `spotify_transport: ${tail}`);
+        }
+        if (/rate.?limit|429|too many requests/i.test(probe)) {
+            throw new DownloadError('network', `spotify_rate_limited: Spotify is rate limiting this account — try again later. ${tail}`);
+        }
+        // A 4xx minting the web token means the sp_dc itself is dead —
+        // deterministic until an operator re-imports a session, so it gets
+        // its own class. A license 4xx is per-track/per-tier entitlement.
+        if (/(api\/token|clienttoken): 4\d\d|no_credentials|web-session/i.test(probe)) {
+            throw new DownloadError('auth', `spotify_web_auth: ${tail || 'Spotify web session expired — re-import session:spotify-web'}`);
+        }
+        if (/widevine-license: 4\d\d|premium formats require/i.test(probe)) {
+            throw new DownloadError('entitlement', `drm_license_refused: ${tail || 'Spotify refused the license for this session class'}`);
+        }
+        // Garbage decode after a successful license means the session was
+        // served decoy keys — observed when a web session regresses to the
+        // AP-token class. Treated as auth so the job terminal-fails instead
+        // of retrying poison forever.
+        if (/invalid audio/i.test(probe)) {
+            throw new DownloadError('auth', `spotify_web_auth: ${tail || 'decoy keys served — the web session regressed'}`);
+        }
+        throw new Error(`spotify-widevine failed (exit ${code ?? '?'}): ${tail || 'no output'}`);
+    }
+    return { file: outFile, format: 'm4a', size: produced.size, cleanup };
+}
+
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 // protobuf 6.x (pywidevine dep) rejects librespot's old generated _pb2 files —
@@ -387,6 +490,8 @@ export function materializeSessions() {
     write('spotify-env-session.json', process.env.SPOTIFY_SESSION_JSON);
     write('amazon-session.json', validJson(process.env.AMAZON_SESSION_JSON));
     write('amazon-device.wvd', process.env.AMAZON_DEVICE_WVD_B64, true);
+    write('spdc-web-session.json', validJson(process.env.SPOTIFY_WEB_SESSION_JSON));
+    write('spotify-device.wvd', process.env.SPOTIFY_DEVICE_WVD_B64, true);
 }
 
 // Durable session material on ephemeral hosts: the connect flows run on the web
@@ -453,6 +558,30 @@ export async function hydrateSessionsFromRedis(force = false): Promise<void> {
                 if (!fs.existsSync(metaPath) || fs.readFileSync(metaPath, 'utf-8') !== metaShared) {
                     fs.mkdirSync(dir, { recursive: true });
                     fs.writeFileSync(metaPath, metaShared, { mode: 0o600 });
+                }
+            }
+        } catch {}
+        // Web-session (Widevine) lane: the sp_dc-carrying browser session is
+        // what Spotify's license service answers with real keys — AP/librespot
+        // tokens get decoys. Shared through kv like every other session; the
+        // WVD travels as base64 text.
+        // Named without a `spotify-` prefix so the librespot session scan
+        // never picks it up (same convention as playplay-creds.json).
+        await writeIfChanged('spdc-web-session.json', 'session:spotify-web');
+        try {
+            const wvdShared = await kvGet('session:spotify-wvd');
+            const wvdPath = path.join(dir, 'spotify-device.wvd');
+            if (!wvdShared) {
+                if (redisAuthoritative && fs.existsSync(wvdPath)) {
+                    try {
+                        fs.rmSync(wvdPath, { force: true });
+                    } catch {}
+                }
+            } else {
+                const decoded = Buffer.from(wvdShared, 'base64');
+                if (!fs.existsSync(wvdPath) || !fs.readFileSync(wvdPath).equals(decoded)) {
+                    fs.mkdirSync(dir, { recursive: true });
+                    fs.writeFileSync(wvdPath, decoded, { mode: 0o600 });
                 }
             }
         } catch {}

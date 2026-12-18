@@ -343,10 +343,16 @@ export async function disconnectSession(platform: 'spotify' | 'tidal' | 'amazon'
             kvDel('session:spotify-meta').catch(() => {}),
             // PlayPlay lane credentials — an explicit import is an independent
             // key, but disconnecting Spotify must end every Spotify auth path.
-            kvDel('session:spotify-playplay').catch(() => {})
+            kvDel('session:spotify-playplay').catch(() => {}),
+            // Web-session (Widevine) lane — same reasoning: an sp_dc import is
+            // independent, but Spotify disconnect ends every Spotify auth.
+            kvDel('session:spotify-web').catch(() => {}),
+            kvDel('session:spotify-wvd').catch(() => {})
         ]);
         rm(/^spotify-(?!env-session).*\.json$/);
         rm(/^playplay-creds\.json$/);
+        rm(/^spdc-web-session\.json$/);
+        rm(/^spotify-device\.wvd$/);
         spotifyProbe.at = 0;
         spotifyProbe.value = null;
         spotifyProbe.error = null;

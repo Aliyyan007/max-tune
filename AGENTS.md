@@ -61,9 +61,33 @@ Max Tune is Aliyyan's substantial multi-platform evolution of the original Qobuz
   rejected when probe evidence shows the platform supplied lossy audio — never
   package lossy audio in a cosmetic lossless container. `SOURCE` remains the
   default and preserves the native bitstream/container.
-- **Spotify** downloads resolve through two lanes in order (both in
+- **Spotify** downloads resolve through three lanes in order (all in
   `lib/platforms/native-tools.ts`, wired in `rawProduce` in server-download.ts):
-  1. **PlayPlay lane** (`downloadSpotifyViaSpotirip`) — `bin/spotirip-lossless`
+  1. **Web-session Widevine lane** (`downloadSpotifyViaWebSession`) —
+     `tools/spotify-widevine.py`: the web player's own acquisition path.
+     Proven end-to-end 2026-12-18: Spotify's license service keys its answer
+     on SESSION CLASS — a token minted from a real `sp_dc` browser cookie
+     (`open.spotify.com/api/token`, TOTP-signed) receives REAL Widevine keys;
+     every AP/keymaster/librespot-class token receives DECOY keys (license
+     200, key decrypts to garbage AAC) regardless of scope, device, or
+     headers. The tool registers the play over the dealer WebSocket (the
+     web player's own registration — populates `file_ids_mp4` and keeps the
+     account off the enforcement radar), then `clienttoken` (bound to the
+     `sp_t` cookie via `js_sdk_data.device_id`) → `widevine-license/v1/audio/
+     license` → storage-resolve → `ffmpeg -decryption_key` → full decode scan
+     (decoy keys demux fine — only decoding exposes them). Premium sessions
+     serve fmt 11 (256k AAC, full track); free sessions serve fmt 10 (128k).
+     Inputs: `data/spdc-web-session.json` (`{sp_dc, sp_t, account}` — named
+     without the `spotify-` prefix so the librespot cred scan ignores it; from
+     env `SPOTIFY_WEB_SESSION_JSON`, Redis `session:spotify-web`, or admin
+     action `import-spotify-web-session`) + `data/spotify-device.wvd`
+     (`SPOTIFY_DEVICE_WVD_B64` / `session:spotify-wvd`; an emulator-extracted
+     Amazon .wvd is 403-refused — use a real Samsung device file). `sp_dc`
+     lasts ~1 year but CAN be revoked; death surfaces as `spotify_web_auth`
+     → 6h `webSession` evidence block + operator re-import. Re-login path
+     used originally: Spotify email OTP to the account's Gmail (6-digit code,
+     no password) driven through CDP on a phone.
+  2. **PlayPlay lane** (`downloadSpotifyViaSpotirip`) — `bin/spotirip-lossless`
      (mcbabel/SpotiRip-Lossless, provisioned at build time by
      `tools/provision-spotirip.mjs` — pinned version + sha256, never committed;
      `npm run provision:spotirip` for local dev). Spotify migrates accounts off
@@ -94,19 +118,12 @@ Max Tune is Aliyyan's substantial multi-platform evolution of the original Qobuz
      `tools/probe-playplay.mjs` probes any candidate triple against the live
      endpoint (403 empty = refused, 403+`0803` = burned token, 500 = invalid,
      200 = granted).
-  3. **Widevine lane (standby)** — `tools/spotify-widevine.py`: the web
-     player's own acquisition path (track-playback → file_ids_mp4 →
-     storage-resolve → synthesized PSSH → widevine-license → ffmpeg
-     `-decryption_key`), producing real AAC 256 on premium. Blocked only on a
-     Spotify-accepted .wvd in `data/spotify-device.wvd` — the Amazon
-     emulator-extracted device is refused (403). Wire in when a real-device
-     (KeyDive) .wvd is supplied.
-  2. **Legacy lane** — persistent librespot daemon
+  3. **Legacy lane** — persistent librespot daemon
      (`tools/spotify-native.py --daemon` + `SpotifyDaemon`) — session stays
      warm; per-track cost is just the CDN fetch. Still serves accounts Spotify
      has not yet migrated; `drm_migrated` verdicts skip it for 24h.
-  When both lanes fail, a deterministic PlayPlay verdict (DownloadError) wins
-  over a plain legacy-lane error.
+  When the lanes fail, a deterministic verdict (DownloadError) wins over a
+  plain legacy-lane error.
 - **Quality is always max** — internal tier `'27'`, mapped per provider
   (Spotify→VERY_HIGH/320kbps Ogg Vorbis through the current librespot path,
   Amazon→Max, Apple→alac-hi, Tidal→HI_RES_LOSSLESS…). There is

@@ -15,6 +15,11 @@ export type AccountEvidence = {
     // PlayPlay-capable, so one axis must never mask the other lane.
     playPlay?: 'unknown' | 'capable' | 'blocked';
     playPlayAt?: number;
+    // Web-session (Widevine) lane verdict — the sp_dc-backed session dies on
+    // its own schedule (cookie revocation, Spotify flagging) independent of
+    // the AP session's migration state, so it needs a separate axis.
+    webSession?: 'unknown' | 'capable' | 'blocked';
+    webSessionAt?: number;
     invalid?: boolean;
     at?: number;
 };
@@ -51,6 +56,7 @@ export function noteAccountEvidence(platform: string, token: string, meta: Accou
         prior.tier === merged.tier &&
         prior.fullAudio === merged.fullAudio &&
         prior.playPlay === merged.playPlay &&
+        prior.webSession === merged.webSession &&
         prior.invalid === merged.invalid &&
         Date.now() - Number(prior.at ?? 0) < 10 * 60 * 1000;
     if (unchanged) return;

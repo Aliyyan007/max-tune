@@ -224,6 +224,39 @@ export async function POST(request: NextRequest) {
                 data = { imported: true, client_version: meta.client_version, token: `${meta.token.slice(0, 8)}…` };
                 break;
             }
+            case 'import-spotify-web-session': {
+                // Browser session (sp_dc cookie) for the Widevine lane — the
+                // only credential class Spotify's license service answers with
+                // real keys. Value: {"sp_dc":"…","sp_t":"…","account":"premium"}
+                // plus optional "wvd_b64" to ship the CDM device file.
+                const raw = body?.session ?? value;
+                if (!raw) throw new Error('session required');
+                const parsed = typeof raw === 'string' ? JSON.parse(raw) : raw;
+                if (typeof parsed?.sp_dc !== 'string' || parsed.sp_dc.length < 16) {
+                    throw new Error('web session must include sp_dc (browser session cookie)');
+                }
+                const dir = path.join(process.cwd(), 'data');
+                fs.mkdirSync(dir, { recursive: true });
+                const { kvSet } = await import('@/lib/queue');
+                const serialized = JSON.stringify({ sp_dc: parsed.sp_dc, sp_t: parsed.sp_t ?? '', account: parsed.account ?? 'unknown' });
+                fs.writeFileSync(path.join(dir, 'spdc-web-session.json'), serialized, { mode: 0o600 });
+                await kvSet('session:spotify-web', serialized);
+                let wvdImported = false;
+                if (typeof parsed?.wvd_b64 === 'string' && parsed.wvd_b64.length > 64) {
+                    const decoded = Buffer.from(parsed.wvd_b64, 'base64');
+                    fs.writeFileSync(path.join(dir, 'spotify-device.wvd'), decoded, { mode: 0o600 });
+                    await kvSet('session:spotify-wvd', parsed.wvd_b64);
+                    wvdImported = true;
+                }
+                // A fresh session means a fresh license posture — clear the
+                // lane verdict so the next download genuinely re-tests.
+                try {
+                    const { noteAccountEvidence, SPOTIFY_VIRTUAL_ACCOUNT } = await import('@/lib/account-evidence');
+                    noteAccountEvidence('spotify', SPOTIFY_VIRTUAL_ACCOUNT, { webSession: 'unknown', webSessionAt: 0 });
+                } catch {}
+                data = { imported: true, account: parsed.account ?? 'unknown', wvdImported };
+                break;
+            }
             case 'report-status': {
                 const id = String(body?.id ?? '');
                 const status = String(body?.status ?? '');

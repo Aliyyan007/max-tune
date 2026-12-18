@@ -24,7 +24,7 @@ import axios from 'axios';
 import { resolveDeezerTrack, resolveDeezerPreview, blowfishKey } from './platforms/deezer';
 import { resolveTidalTrack, resolveTidalPreview } from './platforms/tidal';
 import { getDownloadInfo } from './qobuz-dl-server';
-import { downloadAppleNative, resolveAmazonStreams, streamSpotifyNative, ffmpegBin, downloadSpotifyViaSpotirip, spotiripUsable } from './platforms/native-tools';
+import { downloadAppleNative, resolveAmazonStreams, streamSpotifyNative, ffmpegBin, downloadSpotifyViaSpotirip, spotiripUsable, downloadSpotifyViaWebSession, spotifyWebUsable } from './platforms/native-tools';
 import { downloadTokenPlan, pickToken, reportDownloadFailure, reportDownloadSuccess } from './token-pool';
 import {
     AccountCapacityError,
@@ -810,6 +810,39 @@ async function rawProduce(source: string, trackId: string, spec: DownloadSpec, c
             spotifyEvidenceHydrated = true;
             await hydrateAccountEvidence([{ platform: 'spotify', token: SPOTIFY_VIRTUAL_ACCOUNT }]).catch(() => {});
         }
+        // Web-session Widevine lane first when provisioned: a real browser
+        // session (sp_dc) mints web-player tokens that Spotify's license
+        // service answers with REAL keys — every AP-class token (librespot,
+        // keymaster, PlayPlay) is served decoys or refusals post-migration.
+        // Premium sessions produce full 256k AAC. The attempt is cheap (one
+        // registered play + one license call); any failure falls through to
+        // the lanes below.
+        let webSessionErr: any = null;
+        const wsEvidence = getAccountEvidence('spotify', SPOTIFY_VIRTUAL_ACCOUNT);
+        const wsBlocked =
+            wsEvidence?.webSession === 'blocked' && Date.now() - Number(wsEvidence.webSessionAt ?? wsEvidence.at ?? 0) < 6 * 60 * 60 * 1000;
+        if (spotifyWebUsable() && !wsBlocked) {
+            try {
+                const r = await downloadSpotifyViaWebSession(trackId);
+                if (wsEvidence?.webSession !== 'capable') {
+                    noteAccountEvidence('spotify', SPOTIFY_VIRTUAL_ACCOUNT, { webSession: 'capable', webSessionAt: Date.now() });
+                }
+                return {
+                    stream: fs.createReadStream(r.file),
+                    format: r.format,
+                    contentLength: r.size || undefined,
+                    cleanup: r.cleanup
+                };
+            } catch (e: any) {
+                webSessionErr = e;
+                // Dead sp_dc / decoy regression is deterministic until an
+                // operator imports a fresh session — skip the lane for a
+                // while rather than paying the attempt on every download.
+                if (/spotify_web_auth/i.test(e?.message ?? '')) {
+                    noteAccountEvidence('spotify', SPOTIFY_VIRTUAL_ACCOUNT, { webSession: 'blocked', webSessionAt: Date.now() });
+                }
+            }
+        }
         let playPlayErr: any = null;
         // License refusals are per-account server-side enforcement — but unlike
         // the immutable legacy migration they flap in waves, so a blocked
@@ -871,8 +904,11 @@ async function rawProduce(source: string, trackId: string, spec: DownloadSpec, c
         // says nothing about what the account could actually serve. Swallowing
         // the precise error would misclassify the job and mask the honest
         // preview fallback the entitlement verdict entitles the user to.
-        if (lastErr && playPlayErr instanceof DownloadError && !(lastErr instanceof DownloadError)) throw playPlayErr;
-        throw lastErr ?? playPlayErr ?? new Error('spotify download failed');
+        if (lastErr && !(lastErr instanceof DownloadError)) {
+            if (playPlayErr instanceof DownloadError) throw playPlayErr;
+            if (webSessionErr instanceof DownloadError) throw webSessionErr;
+        }
+        throw lastErr ?? playPlayErr ?? webSessionErr ?? new Error('spotify download failed');
     }
 
     if (source === 'apple-preview') {
