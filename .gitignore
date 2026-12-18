@@ -70,3 +70,5 @@ Reference Code/
 # local Python/virtual environments and transient job artifacts
 /.venv-worker/
 /.tmp-*
+
+__pycache__/

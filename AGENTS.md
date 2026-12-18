@@ -131,6 +131,27 @@ Max Tune is Aliyyan's substantial multi-platform evolution of the original Qobuz
      `tools/probe-playplay.mjs` probes any candidate triple against the live
      endpoint (403 empty = refused, 403+`0803` = burned token, 500 = invalid,
      200 = granted).
+     **Scoped-auth rewrite proxy** (proven 2026-12-18, real OGG_VORBIS_320):
+     playplay also keys its grant on the *auth-token class*. SpotiRip sends
+     the raw `login5.AccessToken()` → migrated accounts get bare 403 on
+     `/playplay/v1/key`, while a keymaster `streaming`-scoped token minted on
+     a live AP session gets 200 + real key. `downloadSpotifyViaSpotirip`
+     therefore mints that token (`tools/spotify-km-token.py`, needs the
+     librespot session blob — falls back to a plain run when mint fails) and
+     spawns `tools/spotify-pp-proxy.py`, a loopback CONNECT proxy that
+     TLS-terminates `*-spclient.spotify.com` with a local CA + `*.spotify.com`
+     leaf (certs in `data/pp-proxy/`, generated once via `cryptography`) and
+     rewrites only `/playplay/` Authorization headers; everything else is
+     raw-tunneled. Go's http.DefaultTransport honors `HTTPS_PROXY`; trust is
+     `certutil -user -addstore Root` on Windows, `SSL_CERT_FILE=<bundle>`
+     (CA + system roots) on unix — do NOT set SSL_CERT_FILE on Windows, the
+     bundle there carries no system roots so every real cert fails. The
+     proxy de-chunks request bodies (Go streams protobuf POSTs with
+     `Transfer-Encoding: chunked`). Proxy lifetime = one download, loopback
+     only. FLAC stays entitlement-gated server-side (`hifi_status: NONE` —
+     market/account rollout) so the lane requests `best` and SpotiRip falls
+     back to OGG_VORBIS_320 itself; that refusal is per-format, not a lane
+     failure.
   3. **Legacy lane** — persistent librespot daemon
      (`tools/spotify-native.py --daemon` + `SpotifyDaemon`) — session stays
      warm; per-track cost is just the CDN fetch. Still serves accounts Spotify

@@ -49,7 +49,7 @@ PIP=.venv-worker/bin/pip
 "$PIP" install --no-cache-dir \
   "requests==2.34.2" "websocket-client==1.9.2" "zeroconf==0.151.5" \
   "PyOgg==0.6.14a1" "PyYAML==6.0.3" "Unidecode==1.4.0" \
-  "pycryptodomex==3.24.0" "defusedxml==0.7.1"
+  "pycryptodomex==3.24.0" "defusedxml==0.7.1" "cryptography==46.0.5"
 
 # Verification must mirror runtime reality: the TypeScript spawns always set
 # PROTOCOL_BUFFERS_PYTHON_IMPLEMENTATION=python (pure-python protobuf accepts

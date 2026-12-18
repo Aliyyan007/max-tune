@@ -1,4 +1,4 @@
-import { spawn, type ChildProcessWithoutNullStreams } from 'child_process';
+import { execFileSync, spawn, type ChildProcessWithoutNullStreams } from 'child_process';
 import { Readable } from 'stream';
 import { pipeline } from 'stream/promises';
 import { annotateToken, pickToken } from '@/lib/token-pool';
@@ -227,6 +227,90 @@ export function spotiripUsable(): boolean {
 
 export type SpotiripResult = { file: string; format: string; size: number; cleanup: () => void };
 
+// PlayPlay scoped-token proxy: migrated accounts refuse the raw login5
+// access token SpotiRip sends to spclient (bare 403 on playplay/v1/key)
+// while a keymaster `streaming`-scoped token — minted by librespot on a live
+// AP session — gets real 200 licenses. tools/spotify-km-token.py mints that
+// token and tools/spotify-pp-proxy.py TLS-terminates *-spclient.spotify.com
+// CONNECTs (local CA + *.spotify.com leaf) to swap the Authorization header.
+// Verified 2026-12-18: rewrote auth → real 8.8MB OGG_VORBIS_320 with cover.
+// Returns null when the scoped token cannot be minted — the plain run still
+// covers accounts whose login5 token class is accepted.
+async function playplayProxyEnv(): Promise<{ env: Record<string, string>; cleanup: () => void } | null> {
+    const sessionBlob = spotifyCredFile();
+    if (!sessionBlob) return null;
+    const workDir = fs.mkdtempSync(path.join(os.tmpdir(), 'ppproxy-'));
+    const tokenFile = path.join(workDir, 'km.token');
+    try {
+        await runNativeTool(PY_BIN, [
+            path.join(process.cwd(), 'tools', 'spotify-km-token.py'),
+            '--creds', sessionBlob, '--out', tokenFile,
+        ], PY_ENV, 90_000);
+    } catch {
+        fs.rmSync(workDir, { recursive: true, force: true });
+        return null;
+    }
+    const certDir = path.join(process.cwd(), 'data', 'pp-proxy');
+    const child = spawn(PY_BIN, [
+        path.join(process.cwd(), 'tools', 'spotify-pp-proxy.py'),
+        '--token-file', tokenFile, '--cert-dir', certDir,
+    ], { env: { ...process.env, ...PY_ENV }, windowsHide: true });
+    const ready = await new Promise<{ port: number; ca: string; bundle: string } | null>((resolve) => {
+        let buf = '';
+        const done = (v: { port: number; ca: string; bundle: string } | null) => {
+            clearTimeout(t);
+            resolve(v);
+        };
+        const t = setTimeout(() => done(null), 30_000);
+        child.stdout.on('data', (d) => {
+            buf += d.toString();
+            const line = buf.split(/\r?\n/)[0];
+            if (line.startsWith('{')) {
+                try {
+                    done(JSON.parse(line));
+                } catch {
+                    done(null);
+                }
+            }
+        });
+        child.on('exit', () => done(null));
+        child.on('error', () => done(null));
+    });
+    if (!ready) {
+        child.kill('SIGKILL');
+        fs.rmSync(workDir, { recursive: true, force: true });
+        return null;
+    }
+    if (process.platform === 'win32') {
+        // Go reads the Windows root store; CurrentUser\\Root needs no admin.
+        // Idempotent — re-adding the same cert is a no-op.
+        try {
+            execFileSync('certutil', ['-user', '-addstore', 'Root', ready.ca], { stdio: 'ignore' });
+        } catch {}
+    }
+    const proxy = `http://127.0.0.1:${ready.port}`;
+    const cleanup = () => {
+        try {
+            child.kill('SIGKILL');
+        } catch {}
+        try {
+            fs.rmSync(workDir, { recursive: true, force: true });
+        } catch {}
+    };
+    // SSL_CERT_FILE is honored by Go on every OS since ~1.18 — but on Windows
+    // the bundle contains only our CA (there are no /etc/ssl roots to merge),
+    // which would break verification of every real server through the raw
+    // tunnels. Windows trust is handled by the CurrentUser\Root install
+    // above; only unix needs the merged bundle.
+    const env: Record<string, string> = {
+        HTTPS_PROXY: proxy, HTTP_PROXY: proxy, https_proxy: proxy, http_proxy: proxy,
+    };
+    if (process.platform !== 'win32') {
+        env.SSL_CERT_FILE = ready.bundle;
+    }
+    return { env, cleanup };
+}
+
 // One full-track download via the PlayPlay lane. Errors are prefixed so the
 // caller can classify: spotify_rate_limited (transient, retry later),
 // drm_license_refused (deterministic per-account refusal → honest preview),
@@ -253,7 +337,7 @@ export async function downloadSpotifyViaSpotirip(trackId: string): Promise<Spoti
     // Spotify's per-account rate limiting (429) punishes. One download at a
     // time per process keeps the lane under the enforcement radar.
     const invocation = spotiripInvocation(bin);
-    const { out, err, code } = await withLibrespotLock(() => {
+    const { out, err, code } = await withLibrespotLock(async () => {
         // A data/playplay-client.json override rewrites the embedded
         // (version, token) pair inside the binary before it runs — this is how
         // a fresh pair ships when Spotify burns the embedded one, without
@@ -263,21 +347,29 @@ export async function downloadSpotifyViaSpotirip(trackId: string): Promise<Spoti
         if (override === 'applied') {
             console.log('[spotirip] applied client.json override from data/playplay-client.json');
         }
-        return runNativeToolFull(
-            invocation.cmd,
-            [
-                ...invocation.preArgs,
-                '--credentials', creds,
-                '-o', outDir,
-                '--output-template', 'audio.{ext}',
-                '--audio-quality', 'best',
-                '--concurrent', '1',
-                '--on-duplicate', 'replace',
-                url
-            ],
-            env,
-            SPOTIRIP_TIMEOUT_MS
-        );
+        const proxy = await playplayProxyEnv();
+        if (proxy) {
+            console.log('[spotirip] playplay auth proxy active — Authorization rewritten to keymaster streaming token');
+        }
+        try {
+            return await runNativeToolFull(
+                invocation.cmd,
+                [
+                    ...invocation.preArgs,
+                    '--credentials', creds,
+                    '-o', outDir,
+                    '--output-template', 'audio.{ext}',
+                    '--audio-quality', 'best',
+                    '--concurrent', '1',
+                    '--on-duplicate', 'replace',
+                    url
+                ],
+                { ...env, ...(proxy?.env ?? {}) },
+                SPOTIRIP_TIMEOUT_MS
+            );
+        } finally {
+            proxy?.cleanup();
+        }
     });
     let produced: string | null = null;
     try {
