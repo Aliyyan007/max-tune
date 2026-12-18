@@ -50,6 +50,7 @@ const copies = [
     ['tools/provision-worker.sh', 'tools/provision-worker.sh'],
     ['tools/provision-spotirip.mjs', 'tools/provision-spotirip.mjs'],
     ['tools/spotify-native.py', 'tools/spotify-native.py'],
+    ['tools/spotify-widevine.py', 'tools/spotify-widevine.py'],
     ['tools/amz-manifest.py', 'tools/amz-manifest.py'],
     ['tools/amz-license.py', 'tools/amz-license.py']
 ];
